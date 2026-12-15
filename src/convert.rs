@@ -11,9 +11,9 @@
 //!
 //! JPEG XL encoding uses jixel and decoding uses jxl-oxide, both in Rust.
 //!
-//! JPEG goes through libjpeg-turbo, which the thumbnails already decode with. Its
-//! container has no alpha plane, so a see-through source is refused by name rather
-//! than flattened onto a colour nobody chose.
+//! JPEG goes through mozjpeg (pure Rust). Its container has no alpha plane, so a
+//! see-through source is composited onto white and reported with a warning rather
+//! than silently altered or refused.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -58,7 +58,6 @@ pub enum Failure {
     /// AVIF orientation or crop metadata is outside the supported preparation subset.
     UnsupportedAvifTransform,
     ProfileNotAttached,
-    JpegNeedsOpaque,
     KeepFormatUnavailable(String),
     ExtensionLies(String, &'static str),
     AnimatedGif,
@@ -93,7 +92,6 @@ impl Failure {
                 Some("AVIF orientation transforms are not supported".into())
             }
             Self::ProfileNotAttached => Some("the colour profile could not be attached".into()),
-            Self::JpegNeedsOpaque => Some("JPEG cannot keep transparency".into()),
             Self::KeepFormatUnavailable(name) => {
                 Some(format!("keep format is not available for {name}"))
             }
@@ -324,6 +322,21 @@ fn same_extension(source: &Path) -> Result<(String, Format), Failure> {
     Ok((extension, format))
 }
 
+/// A non-fatal change the encoder had to make to write the requested format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Warning {
+    /// JPEG has no alpha channel, so see-through pixels were composited onto white.
+    FlattenedOntoWhite,
+}
+
+impl Warning {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::FlattenedOntoWhite => "transparency flattened onto white",
+        }
+    }
+}
+
 /// The result of re-encoding one file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Converted {
@@ -332,6 +345,9 @@ pub struct Converted {
     /// Dimensions actually written, which differ from the source when resizing.
     pub width: u32,
     pub height: u32,
+    /// Set when the encoder had to adapt the source (such as flattening alpha
+    /// onto white for JPEG) so callers can warn without refusing the file.
+    pub warning: Option<Warning>,
 }
 
 /// Encode `image` in `format` at whatever AVIF speed the process is currently set
@@ -367,29 +383,48 @@ pub fn encode_with_speed(
     profile: Option<&[u8]>,
     avif_speed: u8,
 ) -> Result<Vec<u8>, Failure> {
+    encode_with_speed_and_warning(image, format, quality, profile, avif_speed)
+        .map(|(encoded, _)| encoded)
+}
+
+fn encode_with_speed_and_warning(
+    image: &DynamicImage,
+    format: Format,
+    quality: Quality,
+    profile: Option<&[u8]>,
+    avif_speed: u8,
+) -> Result<(Vec<u8>, Option<Warning>), Failure> {
     let profile = profile.filter(|profile| !profile.is_empty());
     match format {
         Format::WebP => {
             let encoded = encode_webp(image, quality).ok_or(Failure::Failed)?;
-            match profile {
+            let encoded = match profile {
                 Some(profile) => {
-                    attach_webp_profile(&encoded, profile).ok_or(Failure::ProfileNotAttached)
+                    attach_webp_profile(&encoded, profile).ok_or(Failure::ProfileNotAttached)?
                 }
-                None => Ok(encoded),
-            }
+                None => encoded,
+            };
+            Ok((encoded, None))
         }
-        Format::Avif => encode_avif(image, quality, profile, avif_speed).ok_or(Failure::Failed),
-        Format::JpegXl => encode_jpeg_xl(image, quality, profile).ok_or(Failure::Failed),
+        Format::Avif => encode_avif(image, quality, profile, avif_speed)
+            .map(|encoded| (encoded, None))
+            .ok_or(Failure::Failed),
+        Format::JpegXl => encode_jpeg_xl(image, quality, profile)
+            .map(|encoded| (encoded, None))
+            .ok_or(Failure::Failed),
         Format::Jpeg => {
-            let encoded = encode_jpeg(image, quality)?;
-            match profile {
+            let (encoded, warning) = encode_jpeg(image, quality)?;
+            let encoded = match profile {
                 Some(profile) => {
-                    attach_jpeg_profile(&encoded, profile).ok_or(Failure::ProfileNotAttached)
+                    attach_jpeg_profile(&encoded, profile).ok_or(Failure::ProfileNotAttached)?
                 }
-                None => Ok(encoded),
-            }
+                None => encoded,
+            };
+            Ok((encoded, warning))
         }
-        Format::Png => encode_png(image, profile).ok_or(Failure::Failed),
+        Format::Png => encode_png(image, profile)
+            .map(|encoded| (encoded, None))
+            .ok_or(Failure::Failed),
         // Callers resolve `Same` against the source before encoding; there is no
         // source here to resolve it against.
         Format::Same => Err(Failure::Failed),
@@ -457,27 +492,131 @@ fn attach_jpeg_profile(encoded: &[u8], profile: &[u8]) -> Option<Vec<u8>> {
 /// source stays one plane; promoted to RGB it would pay for two chroma planes of
 /// nothing. Lossless never reaches here; the window and the CLI both refuse it for
 /// JPEG, so `None` only has to be safe.
-fn encode_jpeg(image: &DynamicImage, quality: Quality) -> Result<Vec<u8>, Failure> {
-    if has_transparency(image) {
-        return Err(Failure::JpegNeedsOpaque);
-    }
+fn encode_jpeg(
+    image: &DynamicImage,
+    quality: Quality,
+) -> Result<(Vec<u8>, Option<Warning>), Failure> {
     let encoder = mozjpeg_rs::Encoder::new(mozjpeg_rs::Preset::BaselineBalanced)
         .quality(quality.0.unwrap_or(100.).round().clamp(1., 100.) as u8)
         .subsampling(mozjpeg_rs::Subsampling::S420);
     let (width, height) = (image.width(), image.height());
+    let flattened = has_transparency(image);
     // Photographs already arrive as RGB8 or Luma8: borrow those buffers instead of
-    // copying every pixel into a second frame before the compressor reads it.
-    let encoded = match image {
-        DynamicImage::ImageLuma8(gray) => encoder.encode_gray(gray.as_raw(), width, height),
-        DynamicImage::ImageLuma16(_) => {
-            encoder.encode_gray(&image.to_luma8().into_raw(), width, height)
+    // copying every pixel into a second frame before the compressor reads it. A
+    // source with real transparency must be composited onto white rather than
+    // handed to `to_rgb8()`, which drops the alpha plane and exposes whatever RGB
+    // values sat underneath transparent pixels (usually black).
+    let encoded = if flattened {
+        match image {
+            DynamicImage::ImageLumaA8(buffer) => {
+                let gray = flatten_luma_a8_onto_white(buffer);
+                encoder.encode_gray(&gray, width, height)
+            }
+            DynamicImage::ImageLumaA16(buffer) => {
+                let gray = flatten_luma_a16_onto_white(buffer);
+                encoder.encode_gray(&gray, width, height)
+            }
+            DynamicImage::ImageRgba8(buffer) => {
+                let rgb = flatten_rgba8_onto_white(buffer);
+                encoder.encode_rgb(&rgb, width, height)
+            }
+            DynamicImage::ImageRgba16(buffer) => {
+                let rgb = flatten_rgba16_onto_white(buffer);
+                encoder.encode_rgb(&rgb, width, height)
+            }
+            DynamicImage::ImageRgba32F(buffer) => {
+                let rgb = flatten_rgba32f_onto_white(buffer);
+                encoder.encode_rgb(&rgb, width, height)
+            }
+            _ => {
+                let rgba = image.to_rgba8();
+                let rgb = flatten_rgba8_onto_white(&rgba);
+                encoder.encode_rgb(&rgb, width, height)
+            }
         }
-        _ => match image.as_rgb8() {
-            Some(rgb) => encoder.encode_rgb(rgb.as_raw(), width, height),
-            None => encoder.encode_rgb(&image.to_rgb8().into_raw(), width, height),
-        },
+    } else {
+        match image {
+            DynamicImage::ImageLuma8(gray) => encoder.encode_gray(gray.as_raw(), width, height),
+            DynamicImage::ImageLuma16(_) => {
+                encoder.encode_gray(&image.to_luma8().into_raw(), width, height)
+            }
+            _ => match image.as_rgb8() {
+                Some(rgb) => encoder.encode_rgb(rgb.as_raw(), width, height),
+                None => encoder.encode_rgb(&image.to_rgb8().into_raw(), width, height),
+            },
+        }
     };
-    encoded.map_err(|_| Failure::Failed)
+    let bytes = encoded.map_err(|_| Failure::Failed)?;
+    Ok((bytes, flattened.then_some(Warning::FlattenedOntoWhite)))
+}
+
+#[inline]
+fn blend_u8_over_white(channel: u8, alpha: u8) -> u8 {
+    let c = u16::from(channel);
+    let a = u16::from(alpha);
+    ((c * a + 255 * (255 - a) + 127) / 255) as u8
+}
+
+#[inline]
+fn blend_u16_over_white(channel: u16, alpha: u16) -> u8 {
+    let c = f32::from(channel) / 65535.0;
+    let a = f32::from(alpha) / 65535.0;
+    ((c * a + (1.0 - a)) * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+#[inline]
+fn blend_f32_over_white(channel: f32, alpha: f32) -> u8 {
+    let c = channel.clamp(0.0, 1.0);
+    let a = alpha.clamp(0.0, 1.0);
+    ((c * a + (1.0 - a)) * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn flatten_rgba8_onto_white(buffer: &image::RgbaImage) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((buffer.width() as usize) * (buffer.height() as usize) * 3);
+    for &[r, g, b, a] in buffer.pixels().map(|pixel| &pixel.0) {
+        rgb.push(blend_u8_over_white(r, a));
+        rgb.push(blend_u8_over_white(g, a));
+        rgb.push(blend_u8_over_white(b, a));
+    }
+    rgb
+}
+
+fn flatten_luma_a8_onto_white(buffer: &image::GrayAlphaImage) -> Vec<u8> {
+    let mut gray = Vec::with_capacity((buffer.width() as usize) * (buffer.height() as usize));
+    for &[l, a] in buffer.pixels().map(|pixel| &pixel.0) {
+        gray.push(blend_u8_over_white(l, a));
+    }
+    gray
+}
+
+fn flatten_rgba16_onto_white(buffer: &image::ImageBuffer<image::Rgba<u16>, Vec<u16>>) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((buffer.width() as usize) * (buffer.height() as usize) * 3);
+    for &[r, g, b, a] in buffer.pixels().map(|pixel| &pixel.0) {
+        rgb.push(blend_u16_over_white(r, a));
+        rgb.push(blend_u16_over_white(g, a));
+        rgb.push(blend_u16_over_white(b, a));
+    }
+    rgb
+}
+
+fn flatten_luma_a16_onto_white(
+    buffer: &image::ImageBuffer<image::LumaA<u16>, Vec<u16>>,
+) -> Vec<u8> {
+    let mut gray = Vec::with_capacity((buffer.width() as usize) * (buffer.height() as usize));
+    for &[l, a] in buffer.pixels().map(|pixel| &pixel.0) {
+        gray.push(blend_u16_over_white(l, a));
+    }
+    gray
+}
+
+fn flatten_rgba32f_onto_white(buffer: &image::Rgba32FImage) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((buffer.width() as usize) * (buffer.height() as usize) * 3);
+    for &[r, g, b, a] in buffer.pixels().map(|pixel| &pixel.0) {
+        rgb.push(blend_f32_over_white(r, a));
+        rgb.push(blend_f32_over_white(g, a));
+        rgb.push(blend_f32_over_white(b, a));
+    }
+    rgb
 }
 
 /// Rewrap an encoded bitstream in WebP's extended container so it can carry an ICCP
@@ -1944,17 +2083,17 @@ pub fn encode_prepared(
     format: Format,
     quality: Quality,
     avif_speed: u8,
-) -> Result<(Format, Vec<u8>), Failure> {
+) -> Result<(Format, Vec<u8>, Option<Warning>), Failure> {
     let format = resolve_prepared(prepared, source, format)?;
     check_lossless_depth(&prepared.image, format, quality)?;
-    let encoded = encode_with_speed(
+    let (encoded, warning) = encode_with_speed_and_warning(
         &prepared.image,
         format,
         quality,
         prepared.profile.as_deref(),
         avif_speed,
     )?;
-    Ok((format, encoded))
+    Ok((format, encoded, warning))
 }
 
 fn decode_failure(error: crate::scan::ConversionDecodeError) -> Failure {
@@ -2046,7 +2185,7 @@ fn convert_to_inner(
     let avif_speed =
         recording.map_or_else(crate::avif::speed, |recording| recording.stamp.avif_speed());
     let (width, height) = (prepared.image.width(), prepared.image.height());
-    let (_, encoded) = encode_prepared(&prepared, source, format, quality, avif_speed)?;
+    let (_, encoded, warning) = encode_prepared(&prepared, source, format, quality, avif_speed)?;
     match recording {
         Some(recording) => write_recorded(
             output_root,
@@ -2064,6 +2203,7 @@ fn convert_to_inner(
         bytes: encoded.len() as u64,
         width,
         height,
+        warning,
     })
 }
 
@@ -2383,34 +2523,128 @@ pub(crate) mod tests {
         assert!(low.len() < high.len());
     }
 
-    /// A cut-out has nowhere to keep its transparency in a JPEG. Flattening it onto a
-    /// colour nobody chose would report "converted" for a file that lost its edge, so
-    /// the file is refused by name. An alpha channel that is all opaque is still fine.
+    /// JPEG has no alpha plane, so a transparent source is composited onto white
+    /// and flagged with a warning instead of failing or dropping alpha to black.
+    /// An alpha channel whose pixels are all opaque encodes quietly without a warning.
     #[test]
-    fn a_transparent_source_is_refused_for_jpeg_by_name() {
+    fn a_transparent_source_for_jpeg_composites_onto_white_with_a_warning() {
         let mut buffer: ImageBuffer<Rgba<u8>, Vec<u8>> =
-            ImageBuffer::from_pixel(16, 16, Rgba([10, 20, 30, 255]));
-        let opaque = encode(
+            ImageBuffer::from_pixel(32, 16, Rgba([10, 20, 30, 255]));
+        let (opaque, opaque_warning) = encode_with_speed_and_warning(
             &DynamicImage::ImageRgba8(buffer.clone()),
             Format::Jpeg,
-            Quality::lossy(80.),
+            Quality::lossy(95.),
             None,
+            crate::avif::DEFAULT_SPEED,
         )
         .expect("an opaque alpha channel still encodes");
         assert!(opaque.len() > 2);
+        assert_eq!(opaque_warning, None);
 
-        buffer.put_pixel(0, 0, Rgba([10, 20, 30, 0]));
-        let refused = encode(
+        // Left half: fully transparent black (raw `to_rgb8()` would turn this
+        // solid black; compositing onto white must make it white). Middle band:
+        // half-transparent black (must blend to mid-grey). Right half stays dark.
+        for y in 0..16 {
+            for x in 0..12 {
+                buffer.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+            }
+            for x in 12..20 {
+                buffer.put_pixel(x, y, Rgba([0, 0, 0, 128]));
+            }
+        }
+        let (flattened, warning) = encode_with_speed_and_warning(
             &DynamicImage::ImageRgba8(buffer),
             Format::Jpeg,
-            Quality::lossy(80.),
+            Quality::lossy(95.),
             None,
-        );
-        assert_eq!(refused, Err(Failure::JpegNeedsOpaque));
+            crate::avif::DEFAULT_SPEED,
+        )
+        .expect("transparent RGBA encodes to JPEG onto white");
+        assert_eq!(warning, Some(Warning::FlattenedOntoWhite));
         assert_eq!(
-            Failure::JpegNeedsOpaque.reason(),
-            Some("JPEG cannot keep transparency".into())
+            Warning::FlattenedOntoWhite.reason(),
+            "transparency flattened onto white"
         );
+        let decoded = image::load_from_memory(&flattened)
+            .expect("the flattened JPEG decodes")
+            .to_rgb8();
+        let transparent_pixel = decoded.get_pixel(4, 8).0;
+        let semi_pixel = decoded.get_pixel(16, 8).0;
+        let opaque_pixel = decoded.get_pixel(28, 8).0;
+        assert!(
+            transparent_pixel.iter().all(|&c| c > 245),
+            "transparent black must flatten onto white, got {transparent_pixel:?}"
+        );
+        assert!(
+            semi_pixel.iter().all(|&c| (110..=145).contains(&c)),
+            "half-transparent black must flatten onto mid-grey, got {semi_pixel:?}"
+        );
+        assert!(
+            opaque_pixel.iter().all(|&c| c < 45),
+            "opaque pixels keep their dark colour, got {opaque_pixel:?}"
+        );
+
+        // Grayscale with alpha stays single-channel grayscale when flattened.
+        let mut gray: image::GrayAlphaImage = ImageBuffer::from_pixel(16, 16, image::LumaA([0, 0]));
+        gray.put_pixel(12, 8, image::LumaA([20, 255]));
+        let (gray_jpeg, gray_warning) = encode_with_speed_and_warning(
+            &DynamicImage::ImageLumaA8(gray),
+            Format::Jpeg,
+            Quality::lossy(95.),
+            None,
+            crate::avif::DEFAULT_SPEED,
+        )
+        .expect("transparent grayscale encodes to JPEG onto white");
+        assert_eq!(gray_warning, Some(Warning::FlattenedOntoWhite));
+        let gray_decoded = image::load_from_memory(&gray_jpeg).expect("gray JPEG decodes");
+        assert!(
+            !gray_decoded.color().has_color(),
+            "transparent grayscale stays single-plane grayscale"
+        );
+        assert!(
+            gray_decoded.to_luma8().get_pixel(2, 2).0[0] > 245,
+            "transparent grayscale pixel flattens to white"
+        );
+
+        // End-to-end `convert_to` reports the warning for transparent sources and
+        // stays quiet for opaque sources.
+        let dir = temp_dir("jpeg-flatten-warn");
+        let out = dir.join("optimised");
+        let transparent_src = dir.join("cutout.png");
+        let mut cutout: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(16, 16, Rgba([20, 40, 60, 255]));
+        cutout.put_pixel(0, 0, Rgba([0, 0, 0, 0]));
+        DynamicImage::ImageRgba8(cutout)
+            .save_with_format(&transparent_src, image::ImageFormat::Png)
+            .unwrap();
+        let written = output_path(&dir, &transparent_src, &out, Format::Jpeg);
+        let converted = convert_to(
+            &out,
+            &transparent_src,
+            &written,
+            Format::Jpeg,
+            Quality::lossy(85.),
+            MaxEdge::FULL,
+        )
+        .expect("transparent PNG converts to JPEG");
+        assert_eq!(converted.warning, Some(Warning::FlattenedOntoWhite));
+        assert!(written.is_file());
+
+        let opaque_src = dir.join("opaque.png");
+        photo(16, 16)
+            .save_with_format(&opaque_src, image::ImageFormat::Png)
+            .unwrap();
+        let opaque_written = output_path(&dir, &opaque_src, &out, Format::Jpeg);
+        let opaque_converted = convert_to(
+            &out,
+            &opaque_src,
+            &opaque_written,
+            Format::Jpeg,
+            Quality::lossy(85.),
+            MaxEdge::FULL,
+        )
+        .expect("opaque PNG converts to JPEG");
+        assert_eq!(opaque_converted.warning, None);
     }
 
     /// The whole point of keeping the format is that the name does not change: the

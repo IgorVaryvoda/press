@@ -851,6 +851,35 @@ impl TableDelegate for AuditTable {
                     // the saving green claimed a win for a file that came back
                     // the same size, which is what a PNG does under lossless.
                     let unchanged = !grew && percent < 0.5;
+                    let delta = div()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(px(if narrow_result { 11. } else { 12. }))
+                        .when(narrow_result, |line| line.line_height(px(13.)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .whitespace_nowrap()
+                        .text_color(if grew {
+                            cx.theme().yellow
+                        } else if unchanged {
+                            cx.theme().muted_foreground
+                        } else {
+                            cx.theme().green
+                        })
+                        // Spelled out where the stacked cell gives it a
+                        // line of its own; beside the size, in a 112px
+                        // column, the words pushed the size out of view.
+                        .child(if grew {
+                            "larger".to_string()
+                        } else if unchanged && narrow_result {
+                            "no change".to_string()
+                        } else if unchanged {
+                            "0%".to_string()
+                        } else {
+                            format!("−{percent:.0}%")
+                        });
+                    let warning = audit
+                        .warnings
+                        .get(&index)
+                        .map(|reason| warning_badge(index, reason, cx));
                     slot.child(
                         div()
                             .font_family(cx.theme().mono_font_family.clone())
@@ -863,33 +892,25 @@ impl TableDelegate for AuditTable {
                     // saturated green block shouted over every number beside them,
                     // and the figure inside the block was the hardest thing in the
                     // row to read.
-                    .child(
+                    .child(if narrow_result {
                         div()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(px(if narrow_result { 11. } else { 12. }))
-                            .when(narrow_result, |line| line.line_height(px(13.)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .whitespace_nowrap()
-                            .text_color(if grew {
-                                cx.theme().yellow
-                            } else if unchanged {
-                                cx.theme().muted_foreground
-                            } else {
-                                cx.theme().green
-                            })
-                            // Spelled out where the stacked cell gives it a
-                            // line of its own; beside the size, in a 112px
-                            // column, the words pushed the size out of view.
-                            .child(if grew {
-                                "larger".to_string()
-                            } else if unchanged && narrow_result {
-                                "no change".to_string()
-                            } else if unchanged {
-                                "0%".to_string()
-                            } else {
-                                format!("−{percent:.0}%")
-                            }),
-                    )
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(delta)
+                            .children(warning)
+                            .into_any_element()
+                    } else if let Some(badge) = warning {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(delta)
+                            .child(badge)
+                            .into_any_element()
+                    } else {
+                        delta.into_any_element()
+                    })
                 })
                 .into_any_element(),
         }
@@ -1040,6 +1061,20 @@ pub(super) fn failure_badge(
                 .text_color(cx.theme().muted_foreground)
                 .child(reason.to_string())
         }))
+}
+
+pub(super) fn warning_badge(index: usize, reason: &str, cx: &App) -> impl IntoElement {
+    let hover = reason.to_string();
+    div()
+        .id(("warned", index))
+        .debug_selector(move || format!("warned-{index}"))
+        .flex_shrink_0()
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(cx.theme().yellow)
+        .tooltip(move |window, cx| Tooltip::new(hover.clone()).build(window, cx))
+        .child("flattened")
 }
 
 pub(super) fn finding_chip(label: &'static str, cx: &App) -> impl IntoElement {

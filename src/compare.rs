@@ -107,6 +107,9 @@ pub struct Pair {
     /// The installed output this pair read back, when it is a finished result
     /// rather than an encode done for the view.
     pub written: Option<SourceIdentity>,
+    /// Set when encoding this preview had to adapt the source (for example
+    /// flattening transparency onto white for JPEG).
+    pub warning: Option<convert::Warning>,
 }
 
 /// One decoded source image for the preview-first view. Opening a file should
@@ -222,6 +225,7 @@ pub fn build(
         height,
         source: trip.source.identity,
         written: None,
+        warning: trip.warning,
     })
 }
 
@@ -234,6 +238,8 @@ pub struct RoundTrip {
     pub converted_bytes: u64,
     /// The format the encoder answered with, which `Same` resolves per file.
     pub format: Format,
+    /// Set when encoding had to adapt the source, such as flattening transparency onto white.
+    pub warning: Option<convert::Warning>,
 }
 
 pub fn round_trip(
@@ -244,13 +250,15 @@ pub fn round_trip(
     avif_speed: u8,
 ) -> Result<RoundTrip, Failure> {
     let source = convert::prepare(path, max_edge)?;
-    let (format, encoded) = convert::encode_prepared(&source, path, format, quality, avif_speed)?;
+    let (format, encoded, warning) =
+        convert::encode_prepared(&source, path, format, quality, avif_speed)?;
     let converted = crate::scan::decode_bytes(&encoded).ok_or(Failure::Failed)?;
     Ok(RoundTrip {
         source,
         converted,
         converted_bytes: encoded.len() as u64,
         format,
+        warning,
     })
 }
 
@@ -290,6 +298,7 @@ pub fn build_written(source: &Path, written: &Path) -> Result<Pair, Failure> {
         height,
         source: prepared.identity,
         written: Some(installed.identity),
+        warning: None,
     })
 }
 
@@ -854,6 +863,7 @@ mod tests {
             height: 1,
             source: crate::manifest::SourceIdentity::from_bytes(b"source"),
             written: None,
+            warning: None,
         };
 
         assert_eq!(pair.saving_percent(1000), 75.);
@@ -913,6 +923,37 @@ mod tests {
             )
             .is_ok(),
             "an explicit lossy request remains supported"
+        );
+    }
+
+    #[test]
+    fn a_transparent_png_compared_as_jpeg_flattens_onto_white_with_a_warning() {
+        let dir = test_dir("jpeg-flatten-compare");
+        let source = dir.join("cutout.png");
+        let mut buffer = ImageBuffer::from_pixel(32, 16, image::Rgba([20u8, 40, 60, 255]));
+        for y in 0..16 {
+            for x in 0..16 {
+                buffer.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+            }
+        }
+        DynamicImage::ImageRgba8(buffer)
+            .save_with_format(&source, image::ImageFormat::Png)
+            .unwrap();
+
+        let trip = round_trip(
+            &source,
+            Format::Jpeg,
+            Quality::lossy(95.),
+            MaxEdge::FULL,
+            crate::avif::DEFAULT_SPEED,
+        )
+        .expect("JPEG comparison flattens transparency onto white");
+        assert_eq!(trip.warning, Some(convert::Warning::FlattenedOntoWhite));
+        let converted = trip.converted.to_rgb8();
+        let pixel = converted.get_pixel(4, 8).0;
+        assert!(
+            pixel.iter().all(|&c| c > 245),
+            "compared JPEG flattened transparent pixels onto white, got {pixel:?}"
         );
     }
 

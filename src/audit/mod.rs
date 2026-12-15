@@ -563,6 +563,11 @@ pub(crate) struct Audit {
     /// The first few of those, named, as the notices line says them. Built when the
     /// map changes rather than per frame: that line is on screen for the whole run.
     failure_summary: String,
+    /// Non-fatal adaptations the encoder made while writing a row (such as
+    /// compositing a transparent PNG onto white for JPEG), keyed like `results`.
+    warnings: HashMap<usize, String>,
+    /// The first few warned rows, named for the completion toast.
+    warning_summary: String,
     /// Files in the folder that claim to be images and will not decode, by name.
     /// Counted nowhere inline: the scan toast names them once per dataset.
     unreadable: Vec<PathBuf>,
@@ -700,6 +705,9 @@ pub(crate) struct Audit {
     /// nothing for them either, and the readout names the count instead of
     /// projecting success across it.
     estimate: Option<(u64, usize, usize)>,
+    /// How many sampled slices in `estimate` had to flatten transparency onto
+    /// white for JPEG, so the bar and Convert rail can warn before Convert runs.
+    estimate_flattened: usize,
     /// Bumped on every settings change so a slow sample can tell it is stale. Dragging
     /// the quality slider fires dozens of these.
     estimate_generation: u64,
@@ -1290,6 +1298,18 @@ impl Audit {
         self.notify_toast(NotificationType::Success, scope, title, message, cx);
     }
 
+    /// A non-fatal warning that stays visible beside a completed run, such as
+    /// JPEG flattening transparency onto white.
+    pub(crate) fn notify_warning(
+        &self,
+        scope: &'static str,
+        title: impl Into<gpui_kit::SharedString>,
+        message: impl Into<gpui_kit::SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.notify_toast(NotificationType::Warning, scope, title, message, cx);
+    }
+
     fn notify_toast(
         &self,
         kind: NotificationType,
@@ -1419,6 +1439,7 @@ impl Audit {
         self.dataset_generation = self.dataset_generation.wrapping_add(1);
         self.estimate_generation = self.estimate_generation.wrapping_add(1);
         self.estimate = None;
+        self.estimate_flattened = 0;
         self.estimate_decodes.lock().clear();
         self.converting = false;
         self.active_target_count = None;
@@ -2314,6 +2335,7 @@ struct Stratum {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SampleOutcome {
     Encoded(u64, u64),
+    EncodedFlattened(u64, u64),
     Refused,
     Unknown,
 }
@@ -2347,10 +2369,20 @@ pub(crate) fn sample_encode(
         return SampleOutcome::Unknown;
     }
     match result {
-        Ok((_, encoded)) => SampleOutcome::Encoded(source_bytes, encoded.len() as u64),
+        Ok((_, encoded, Some(convert::Warning::FlattenedOntoWhite))) => {
+            SampleOutcome::EncodedFlattened(source_bytes, encoded.len() as u64)
+        }
+        Ok((_, encoded, None)) => SampleOutcome::Encoded(source_bytes, encoded.len() as u64),
         Err(convert::Failure::Failed) => SampleOutcome::Unknown,
         Err(_) => SampleOutcome::Refused,
     }
+}
+
+pub(crate) fn flattened_samples(slices: &[(u64, SampleOutcome)]) -> usize {
+    slices
+        .iter()
+        .filter(|(_, sample)| matches!(sample, SampleOutcome::EncodedFlattened(..)))
+        .count()
 }
 
 /// Project the encoded size of a whole list from a few real encodes.
@@ -2372,7 +2404,8 @@ pub(crate) fn project_total(slices: &[(u64, SampleOutcome)]) -> Option<(u64, usi
     let sampled: Vec<f64> = slices
         .iter()
         .filter_map(|(_, sample)| match sample {
-            SampleOutcome::Encoded(source, encoded) => Some(ratio((*source, *encoded))),
+            SampleOutcome::Encoded(source, encoded)
+            | SampleOutcome::EncodedFlattened(source, encoded) => Some(ratio((*source, *encoded))),
             SampleOutcome::Refused | SampleOutcome::Unknown => None,
         })
         .collect();
@@ -2391,7 +2424,8 @@ pub(crate) fn project_total(slices: &[(u64, SampleOutcome)]) -> Option<(u64, usi
     let projected: f64 = slices
         .iter()
         .map(|(slice_bytes, sample)| match sample {
-            SampleOutcome::Encoded(source, encoded) => {
+            SampleOutcome::Encoded(source, encoded)
+            | SampleOutcome::EncodedFlattened(source, encoded) => {
                 *slice_bytes as f64 * ratio((*source, *encoded))
             }
             SampleOutcome::Refused => 0.,
@@ -2698,6 +2732,7 @@ pub(crate) fn build_audit(
             gallery_columns: None,
             gallery_visible: 0..0,
             estimate: None,
+            estimate_flattened: 0,
             estimate_generation: 0,
             estimate_decodes: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             dataset_generation: 0,
@@ -2734,6 +2769,8 @@ pub(crate) fn build_audit(
             stopped_run: None,
             failures: HashMap::new(),
             failure_summary: String::new(),
+            warnings: HashMap::new(),
+            warning_summary: String::new(),
             unreadable,
             walk_errors,
             existing_output,

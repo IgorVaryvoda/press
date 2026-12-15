@@ -2,7 +2,7 @@
 
 use super::toolbar::segment;
 use super::*;
-use table::{failure_badge, finding_chip};
+use table::{failure_badge, finding_chip, warning_badge};
 
 /// The same words the list columns and the column picker use. The gallery used
 /// to call the pixel count "Pixels" and the density "Bytes/pixel", so switching
@@ -337,6 +337,11 @@ impl Audit {
                         entry
                             .extension_lies()
                             .then(|| finding_chip("mislabelled", cx)),
+                    )
+                    .children(
+                        self.warnings
+                            .get(&index)
+                            .map(|reason| warning_badge(index, reason, cx)),
                     )
                     // A tile has no result column, so the run's verdict for this
                     // file goes where its size does. Only the word fits here; the

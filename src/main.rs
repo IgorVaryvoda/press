@@ -1941,6 +1941,11 @@ struct ConversionFile {
     width: Option<u32>,
     height: Option<u32>,
     error: Option<String>,
+    /// Non-fatal adaptation the encoder made (such as flattening alpha onto white
+    /// for JPEG). Omitted when none, so existing JSON consumers see no extra key
+    /// on ordinary runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
     skipped: bool,
     /// Why the file was skipped. Errors and skips are named, not counted.
     reason: Option<String>,
@@ -1950,6 +1955,7 @@ struct ConversionRun {
     before: u64,
     after: u64,
     failed: usize,
+    warned: usize,
     files: Vec<ConversionFile>,
     /// The run record on disk, or `None` when it could not be written. Replace
     /// mode's undo reads it, so a report that named one that is not there would
@@ -2235,6 +2241,7 @@ fn queue_run<'a>(
             width: None,
             height: None,
             error: None,
+            warning: None,
             skipped: true,
             reason: Some(reason),
         });
@@ -2335,11 +2342,10 @@ fn project_run(
 /// over a container with no encoder and over a file whose extension lies.
 ///
 /// The per-file refusals a dry run cannot make are the ones that need the
-/// pixels of every file: JPEG over a source with real transparency, an
-/// animated GIF, PNG, WebP or JPEG XL. Those still fail on the real run, so a
-/// clean dry run is not a promise that every file converts. What the samples
-/// prove — including a lossless request over a depth the format cannot keep —
-/// stays out of the projection instead of borrowing the average.
+/// pixels of every file: an animated GIF, PNG, WebP or JPEG XL. Those still fail
+/// on the real run, so a clean dry run is not a promise that every file converts.
+/// What the samples prove — including a lossless request over a depth the format
+/// cannot keep — stays out of the projection instead of borrowing the average.
 fn dry_run_headless(
     queued: &Queued,
     format: Format,
@@ -2351,6 +2357,7 @@ fn dry_run_headless(
         before: 0,
         after: 0,
         failed: 0,
+        warned: 0,
         files: Vec::with_capacity(queued.entries.len()),
         written_manifest: None,
         projected: None,
@@ -2407,6 +2414,7 @@ fn dry_run_headless(
             width: None,
             height: None,
             error,
+            warning: None,
             skipped: false,
             reason: None,
         });
@@ -2470,6 +2478,7 @@ fn convert_headless(
         before: 0,
         after: 0,
         failed: 0,
+        warned: 0,
         files: Vec::with_capacity(entries.len()),
         written_manifest: None,
         projected: None,
@@ -2491,6 +2500,12 @@ fn convert_headless(
                 Ok(converted) => {
                     totals.before += entry.bytes;
                     totals.after += converted.bytes;
+                    let warning = converted
+                        .warning
+                        .map(|warning| warning.reason().to_string());
+                    if warning.is_some() {
+                        totals.warned += 1;
+                    }
                     let delta = entry.bytes as i64 - converted.bytes as i64;
                     let percent = delta as f64 / entry.bytes.max(1) as f64 * 100.;
                     let resized = if converted.width == entry.width {
@@ -2498,9 +2513,13 @@ fn convert_headless(
                     } else {
                         format!("  {}x{}", converted.width, converted.height)
                     };
+                    let warning_note = warning
+                        .as_deref()
+                        .map(|reason| format!("  warning: {reason}"))
+                        .unwrap_or_default();
                     if !json {
                         outln!(
-                            "{:<52} {:>9} -> {:>9}  {percent:+.0}%{resized}",
+                            "{:<52} {:>9} -> {:>9}  {percent:+.0}%{resized}{warning_note}",
                             entry.name(),
                             format_bytes(entry.bytes),
                             format_bytes(converted.bytes)
@@ -2516,6 +2535,7 @@ fn convert_headless(
                         width: Some(converted.width),
                         height: Some(converted.height),
                         error: None,
+                        warning,
                         skipped: false,
                         reason: None,
                     });
@@ -2543,6 +2563,7 @@ fn convert_headless(
                                 .reason()
                                 .unwrap_or_else(|| "conversion failed".to_string()),
                         ),
+                        warning: None,
                         skipped: false,
                         reason: None,
                     });
@@ -2575,8 +2596,13 @@ fn convert_headless(
         let growth = totals.after > totals.before;
         let delta = totals.before.abs_diff(totals.after);
         let percent = delta as f64 / totals.before.max(1) as f64 * 100.;
+        let warned_tail = match totals.warned {
+            0 => String::new(),
+            1 => ", 1 flattened onto white".to_string(),
+            count => format!(", {count} flattened onto white"),
+        };
         outln!(
-            "\n{} converted to {} at {} ({}): {} -> {}, {} {} ({percent:.0}%){}",
+            "\n{} converted to {} at {} ({}): {} -> {}, {} {} ({percent:.0}%){}{warned_tail}",
             entries.len() - totals.failed,
             format.label(),
             quality.label(),
@@ -2932,6 +2958,7 @@ fn refused_files(scanned: &scan::Scan, reason: &str) -> Vec<ConversionFile> {
             width: None,
             height: None,
             error: Some(reason.to_string()),
+            warning: None,
             skipped: false,
             reason: None,
         })
@@ -4465,6 +4492,8 @@ struct CompareReport {
     /// Peak signal-to-noise ratio over RGBA, in dB. `null` when the pixels are
     /// identical. A pixel difference, not a perceptual verdict.
     psnr_db: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<&'static str>,
     out: Option<String>,
 }
 
@@ -4562,6 +4591,7 @@ fn compare_headless(target: &Path, args: &Args) -> i32 {
             converted_bytes: trip.converted_bytes,
             saving_percent: saving,
             psnr_db: difference,
+            warning: trip.warning.map(convert::Warning::reason),
             out: args.compare_out.as_deref().map(path_text),
         };
         if let Err(error) = write_json(&report) {
@@ -4582,6 +4612,9 @@ fn compare_headless(target: &Path, args: &Args) -> i32 {
                 "PSNR {db:.1} dB"
             ))
         );
+        if let Some(warning) = trip.warning {
+            outln!("warning: {}", warning.reason());
+        }
         if let Some(out) = &args.compare_out {
             outln!("wrote {} (original left, converted right)", out.display());
         }
@@ -7352,6 +7385,60 @@ mod tests {
             .count();
         assert_eq!(planned, 1);
         assert!(!out_dir.exists(), "a dry run writes nothing");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn convert_headless_flattens_transparent_png_to_jpeg_with_a_warning() {
+        let base = temp_root("jpeg-flatten-cli");
+        let root = base.join("photos");
+        std::fs::create_dir_all(&root).unwrap();
+        let out_dir = base.join("exports");
+        let cutout = root.join("emaillist.png");
+        let mut buffer = image::RgbaImage::from_pixel(32, 16, image::Rgba([20, 40, 60, 255]));
+        for y in 0..16 {
+            for x in 0..16 {
+                buffer.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+            }
+        }
+        image::DynamicImage::ImageRgba8(buffer)
+            .save_with_format(&cutout, image::ImageFormat::Png)
+            .unwrap();
+
+        let entries = probe_all(&[cutout]);
+        let queued = plan_run(&root, &out_dir, &entries, Format::Jpeg, false);
+        let manifest = manifest::Manifest::default();
+        let destination = convert::Destination {
+            out_dir: &out_dir,
+            backups: None,
+            manifest: &manifest,
+        };
+        let run = convert_headless(
+            &root,
+            &queued,
+            &destination,
+            Format::Jpeg,
+            Quality::lossy(90.),
+            MaxEdge::FULL,
+            true,
+            false,
+        );
+
+        assert_eq!(run.failed, 0);
+        assert_eq!(run.warned, 1);
+        assert_eq!(run.files.len(), 1);
+        assert_eq!(run.files[0].status, "converted");
+        assert_eq!(run.files[0].error, None);
+        assert_eq!(
+            run.files[0].warning.as_deref(),
+            Some("transparency flattened onto white")
+        );
+        let written = out_dir.join("emaillist.jpg");
+        let decoded = image::open(&written).expect("written JPEG opens").to_rgb8();
+        assert!(
+            decoded.get_pixel(4, 8).0.iter().all(|&c| c > 245),
+            "transparent pixels flattened to white"
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 

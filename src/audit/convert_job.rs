@@ -606,6 +606,11 @@ impl Audit {
                                                 converted.bytes,
                                                 converted.written,
                                             );
+                                            if let Some(warning) = converted.warning {
+                                                audit
+                                                    .warnings
+                                                    .insert(index, warning.reason().to_string());
+                                            }
                                         }
                                         audit.record_delivery(&delivery.id, true);
                                     }
@@ -627,6 +632,9 @@ impl Audit {
                             }
                             if !audit.failures.is_empty() {
                                 audit.failure_summary = named(audit.failure_names().into_iter());
+                            }
+                            if !audit.warnings.is_empty() {
+                                audit.warning_summary = named(audit.warning_names().into_iter());
                             }
                             cx.notify();
                         })
@@ -703,7 +711,21 @@ impl Audit {
                         // stop, not a completion worth announcing.
                         if !stopped && !audit.results.is_empty() {
                             let summary = audit.conversion_summary();
-                            audit.notify_success("conversion", "Conversion complete", summary, cx);
+                            if !audit.warnings.is_empty() {
+                                audit.notify_warning(
+                                    "conversion",
+                                    "Converted with warnings",
+                                    format!("{summary} · {}", audit.warning_summary),
+                                    cx,
+                                );
+                            } else {
+                                audit.notify_success(
+                                    "conversion",
+                                    "Conversion complete",
+                                    summary,
+                                    cx,
+                                );
+                            }
                         }
                     }
                     // The list stays. Taking the window to a full-screen

@@ -5760,6 +5760,119 @@ fn a_clean_run_toasts_the_same_sentence_as_the_results_bar(cx: &mut TestAppConte
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[gpui_kit::test]
+fn a_transparent_png_converts_to_jpeg_with_a_warning_not_a_failure(cx: &mut TestAppContext) {
+    cx.update(init_theme);
+    let dir = scan_fixture("jpeg-flatten-ui");
+    let path = dir.join("emaillist.png");
+    let mut buffer = image::RgbaImage::from_pixel(32, 16, image::Rgba([30, 50, 70, 255]));
+    for y in 0..16 {
+        for x in 0..16 {
+            buffer.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+        }
+    }
+    image::DynamicImage::ImageRgba8(buffer)
+        .save_with_format(&path, image::ImageFormat::Png)
+        .unwrap();
+    let entries = vec![scan::probe(&path).expect("transparent PNG probes")];
+
+    let launch = Launch {
+        root: dir.clone(),
+        entries,
+        skipped_heic: 0,
+        skipped_packages: 0,
+        unreadable: Vec::new(),
+        walk_errors: Vec::new(),
+        existing_output: 0,
+        open_single: false,
+        format: Format::Jpeg,
+        quality: Quality::lossy(85.),
+        max_edge: MaxEdge::FULL,
+        grid: false,
+        recent_folders: Vec::new(),
+        columns: ColumnPrefs::default(),
+        output: crate::settings::Output::default(),
+        include_subfolders: false,
+        sidebar_open: true,
+        rail_width: None,
+    };
+    let mut built = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let audit = build_audit(launch, window, cx);
+        built = Some(audit.clone());
+        Root::new(audit, window, cx).bg(cx.theme().background)
+    });
+    let audit = built.expect("the audit is built for the production Root");
+    audit.update(cx, |audit, cx| {
+        audit.toggle_select_all(cx);
+    });
+    cx.executor()
+        .advance_clock(ESTIMATE_DELAY + Duration::from_millis(50));
+    cx.run_until_parked();
+
+    audit.read_with(cx, |audit, _| {
+        assert_eq!(
+            audit.estimate_flattened, 1,
+            "the pre-convert estimate flags the transparent sample"
+        );
+        let note = audit.savings_note().expect("estimate note");
+        assert!(
+            note.contains("transparency flattened onto white"),
+            "bar readout warns before conversion: {note}"
+        );
+        assert!(
+            !note.contains("refused"),
+            "transparent PNG for JPEG is warned, not refused: {note}"
+        );
+        assert_eq!(
+            audit.output_warning_note().as_deref(),
+            Some("JPEG flattens transparency onto white")
+        );
+    });
+
+    audit.update(cx, |audit, cx| audit.start_conversion(cx));
+    cx.run_until_parked();
+
+    let (summary, warning_summary) = audit.read_with(cx, |audit, _| {
+        assert!(audit.failures.is_empty(), "{:?}", audit.failures);
+        assert_eq!(audit.results.len(), 1);
+        assert_eq!(
+            audit.warnings.get(&0).map(String::as_str),
+            Some("transparency flattened onto white")
+        );
+        assert!(
+            audit.warning_summary.contains("emaillist.png"),
+            "warning summary names the file: {}",
+            audit.warning_summary
+        );
+        let note = audit.savings_note().expect("post-run note");
+        assert!(
+            note.contains("1 flattened onto white"),
+            "post-run bar readout keeps the warning count: {note}"
+        );
+        assert_eq!(
+            audit.output_warning_note().as_deref(),
+            Some("1 image had transparency flattened onto white")
+        );
+        (audit.conversion_summary(), audit.warning_summary.clone())
+    });
+
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(notification_count(cx), 1);
+    let expected_toast = format!("error-toast-message:{summary} · {warning_summary}");
+    let toast_selector: &'static str = Box::leak(expected_toast.clone().into_boxed_str());
+    assert!(
+        cx.debug_bounds(toast_selector).is_some(),
+        "warning toast carries the conversion summary and named warning: {expected_toast}"
+    );
+    assert!(
+        cx.debug_bounds("warned-0").is_some(),
+        "the warned row renders a flattened badge"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A run that finishes after its folder is gone belongs to the old dataset:
 /// its trailing recount must not become the new folder's undo count.
 #[gpui_kit::test]
@@ -9292,6 +9405,7 @@ fn comparison_grip_and_canvas_own_pointer_and_keyboard_input(cx: &mut TestAppCon
                 height: 1600,
                 source: crate::manifest::SourceIdentity::from_bytes(b"source"),
                 written: None,
+                warning: None,
             })),
             failed: false,
             split: 0.5,

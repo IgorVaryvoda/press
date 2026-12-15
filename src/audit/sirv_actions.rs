@@ -1456,6 +1456,9 @@ impl Audit {
             if self.failures.remove(&index).is_some() {
                 self.failure_summary = named(self.failure_names().into_iter());
             }
+            if self.warnings.remove(&index).is_some() {
+                self.warning_summary = named(self.warning_names().into_iter());
+            }
             self.completed_outputs.retain(|(done, _)| *done != index);
         } else {
             self.entries.push(entry);

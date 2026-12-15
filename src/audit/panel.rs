@@ -199,8 +199,13 @@ impl Audit {
             let (before, after) = self.converted_totals();
             let growth = after > before;
             let percent = before.abs_diff(after) as f32 / before.max(1) as f32 * 100.;
+            let warned = if self.warnings.is_empty() {
+                String::new()
+            } else {
+                format!(" · {} flattened onto white", self.warnings.len())
+            };
             return Some(format!(
-                "· {} written, {:.0}% {}",
+                "· {} written, {:.0}% {}{warned}",
                 format_bytes(after),
                 percent,
                 if growth { "larger" } else { "saved" },
@@ -217,7 +222,7 @@ impl Audit {
         let growth = projected > source;
         let percent = source.abs_diff(projected) as f32 / source as f32 * 100.;
         Some(format!(
-            "· ≈{} output, {:.0}% {}{}",
+            "· ≈{} output, {:.0}% {}{}{}",
             format_bytes(projected),
             percent,
             if growth { "larger" } else { "saved" },
@@ -225,6 +230,11 @@ impl Audit {
                 format!(" · {refused} refused")
             } else {
                 String::new()
+            },
+            if self.estimate_flattened > 0 {
+                " · transparency flattened onto white"
+            } else {
+                ""
             },
         ))
     }
@@ -789,6 +799,13 @@ impl Audit {
                             .text_color(cx.theme().muted_foreground)
                             .child(detail),
                     )
+                    .children(self.output_warning_note().map(|warning| {
+                        div()
+                            .debug_selector(|| "output-warning".into())
+                            .text_size(px(11.))
+                            .text_color(cx.theme().yellow)
+                            .child(warning)
+                    }))
                     .child(
                         div()
                             .mt_1()
@@ -2235,6 +2252,24 @@ impl Audit {
             }))
     }
 
+    /// The warning carried beside the Convert rail's estimate or results when
+    /// JPEG had to (or will) composite transparency onto white.
+    pub(super) fn output_warning_note(&self) -> Option<String> {
+        if self.converting {
+            return None;
+        }
+        if !self.results.is_empty() {
+            return match self.warnings.len() {
+                0 => None,
+                1 => Some("1 image had transparency flattened onto white".into()),
+                count => Some(format!(
+                    "{count} images had transparency flattened onto white"
+                )),
+            };
+        }
+        (self.estimate_flattened > 0).then(|| "JPEG flattens transparency onto white".to_string())
+    }
+
     /// The payoff and the commit, immediately after the knobs that determine it:
     /// what the folder costs now, what it would cost converted, and the button.
     fn output_summary(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2436,6 +2471,13 @@ impl Audit {
                             .text_color(cx.theme().muted_foreground)
                             .child(detail),
                     )
+                    .children(self.output_warning_note().map(|warning| {
+                        div()
+                            .debug_selector(|| "output-warning".into())
+                            .text_size(px(11.))
+                            .text_color(cx.theme().yellow)
+                            .child(warning)
+                    }))
             })
             .when(!self.results.is_empty() && !self.converting, |block| {
                 block

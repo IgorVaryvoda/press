@@ -378,6 +378,9 @@ impl Audit {
                         .absolute()
                         .top(px(8.))
                         .left(px(divider + 12.))
+                        .flex()
+                        .items_center()
+                        .gap_1()
                         .child(compare_chip(
                             match comparison.written.as_ref() {
                                 // The file, not the format: in result mode this
@@ -393,7 +396,23 @@ impl Audit {
                             },
                             cx.theme().green,
                             cx,
-                        )),
+                        ))
+                        .children(
+                            pair.warning
+                                .map(convert::Warning::reason)
+                                .or_else(|| {
+                                    comparison
+                                        .written
+                                        .is_some()
+                                        .then(|| {
+                                            self.warnings.get(&comparison.index).map(String::as_str)
+                                        })
+                                        .flatten()
+                                })
+                                .map(|reason| {
+                                    compare_chip(reason.to_string(), cx.theme().yellow, cx)
+                                }),
+                        ),
                 );
         }
 

@@ -177,11 +177,14 @@ impl Audit {
             job.cancelled
                 .store(true, std::sync::atomic::Ordering::Release);
         }
-        // The failures go with the results. "JPEG cannot keep transparency" is a fact
-        // about the run that said it, not about the same folder aimed at WebP, and a
-        // badge left over from settings nobody is using any more is a lie.
+        // The failures and warnings go with the results. A warning about JPEG
+        // flattening transparency is a fact about the run that said it, not about
+        // the same folder aimed at WebP, and a badge left over from settings
+        // nobody is using any more is a lie.
         self.failures.clear();
         self.failure_summary.clear();
+        self.warnings.clear();
+        self.warning_summary.clear();
         // Whatever narrowed the list to them has to go too: a filter with no chip
         // left to turn it off is a list gone empty for no stated reason.
         if self.finding == Some(Finding::Failed) {
@@ -195,6 +198,21 @@ impl Audit {
     /// for are the first three in the folder and not three the map happened to pick.
     pub(super) fn failure_names(&self) -> Vec<String> {
         let mut rows: Vec<(&usize, &String)> = self.failures.iter().collect();
+        rows.sort_by_key(|(index, _)| **index);
+        rows.into_iter()
+            .filter_map(|(index, reason)| {
+                let entry = self.entries.get(*index)?;
+                Some(format!(
+                    "{} ({reason})",
+                    entry_label(&self.root, self.show_parent(), entry)
+                ))
+            })
+            .collect()
+    }
+
+    /// Warned rows in list order, matching `failure_names`.
+    pub(super) fn warning_names(&self) -> Vec<String> {
+        let mut rows: Vec<(&usize, &String)> = self.warnings.iter().collect();
         rows.sort_by_key(|(index, _)| **index);
         rows.into_iter()
             .filter_map(|(index, reason)| {
@@ -537,6 +555,7 @@ impl Audit {
     pub(super) fn schedule_estimate(&mut self, cx: &mut Context<Self>) {
         self.estimate_generation += 1;
         self.estimate = None;
+        self.estimate_flattened = 0;
         if self.scanning.is_some() {
             return;
         }
@@ -692,12 +711,14 @@ impl Audit {
             let Some((projected, counted, refused)) = project_total(&sampled) else {
                 return;
             };
+            let flattened = flattened_samples(&sampled);
             let _ = this.update(cx, |audit, cx| {
                 // A newer change started while this was encoding.
                 if audit.estimate_generation == generation
                     && audit.dataset_generation == dataset_generation
                 {
                     audit.estimate = Some((projected, counted, refused));
+                    audit.estimate_flattened = flattened;
                     cx.notify();
                 }
             });
