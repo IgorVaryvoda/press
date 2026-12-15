@@ -40,7 +40,7 @@ tempfile = "3.27.0"
 cargo-packager-updater = { version = "0.2.3", optional = true }
 # Camera raw decoding, pure Rust. `mmap` is left out because a mapped file truncated
 # mid-read kills the process; `icc` because Press develops to the built-in sRGB.
-flashraw = { version = "0.1.1", default-features = false, features = ["rayon", "simd"] }
+flashraw = { version = "0.7.0", default-features = false, features = ["rayon", "simd"] }
 
 [features]
 updater = ["dep:cargo-packager-updater"]

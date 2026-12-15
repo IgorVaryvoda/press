@@ -63,6 +63,7 @@ jobs:
         shell: pwsh
         run: |
           choco install pkgconfiglite -y --no-progress
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "libjpeg-turbo:x64-windows-static"
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "libavif[aom,dav1d]:x64-windows-static"
           "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
           "VCPKGRS_TRIPLET=x64-windows-static" >> $env:GITHUB_ENV

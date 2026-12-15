@@ -104,12 +104,9 @@ fn with_header<T>(path: &Path, read: impl FnOnce(&FlashRaw<'_>) -> T) -> Option<
 /// wrong output, and this one would be reported as a saving.
 pub fn decode_bytes(bytes: &[u8]) -> Option<DynamicImage> {
     let raw = open(bytes)?;
-    let options = DecodeOptions {
-        output: OutputFormat::Rgb16,
-        limits: limits(),
-        corruption_policy: flashraw::CorruptionPolicy::Strict,
-        ..Default::default()
-    };
+    let mut options = DecodeOptions::new(OutputFormat::Rgb16);
+    options.limits = limits();
+    options.corruption_policy = flashraw::CorruptionPolicy::Strict;
     match raw.decode(options.clone()) {
         Ok(frame) => {
             let mut pixels = frame.as_u16()?.to_vec();
@@ -126,13 +123,11 @@ pub fn decode_bytes(bytes: &[u8]) -> Option<DynamicImage> {
         // That is the one image these files can give, so it is the source.
         // FlashRaw takes it only when it covers 90% of the image each way.
         Err(flashraw::Error::UnsupportedCompression { .. }) => {
-            let frame = raw
-                .decode(DecodeOptions {
-                    output: OutputFormat::Rgba8,
-                    preview_fallback: true,
-                    ..options
-                })
-                .ok()?;
+            let mut fallback = DecodeOptions::new(OutputFormat::Rgba8);
+            fallback.limits = options.limits;
+            fallback.corruption_policy = options.corruption_policy;
+            fallback.preview_fallback = true;
+            let frame = raw.decode(fallback).ok()?;
             let rgba = RgbaImage::from_raw(frame.width(), frame.height(), frame.as_u8()?.to_vec())?;
             Some(DynamicImage::ImageRgb8(
                 DynamicImage::ImageRgba8(rgba).into_rgb8(),
