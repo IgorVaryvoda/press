@@ -149,6 +149,20 @@ jobs:
       - name: Install packager
         run: cargo install cargo-packager --version 0.11.8 --locked
 
+      # cargo-packager 0.11.8 caches AppRun-x86_64 with mode 0764, which copies
+      # into AppDir as 0744 under umask 0022. Newer appimagetool builds reject
+      # any AppRun below 0755, so pre-seed the cached file at 0755; cargo-packager
+      # skips downloading when the path already exists.
+      - name: Pre-seed AppRun with 0755 permissions (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage"
+          mkdir -p "$cache_dir"
+          curl -fsSLo "$cache_dir/AppRun-x86_64" \
+            "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64"
+          chmod 0755 "$cache_dir/AppRun-x86_64"
+
       - name: Build signed installer
         if: runner.os != 'macOS'
         env:
