@@ -48,12 +48,13 @@ fn scan_fixture(name: &str) -> PathBuf {
 }
 
 fn scan_fixture_in(base: &Path, name: &str) -> PathBuf {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("the system clock is after the Unix epoch")
-        .as_nanos();
-    let root = base.join(format!("press-audit-{name}-{nonce}"));
-    std::fs::create_dir_all(&root).expect("the scan fixture folder is created");
+    // Parallel audits can start on the same clock tick and use identical
+    // filenames. Reserve a fresh directory before either one writes its files.
+    let root = tempfile::Builder::new()
+        .prefix(&format!("press-audit-{name}-"))
+        .tempdir_in(base)
+        .expect("the scan fixture folder is created")
+        .keep();
     std::fs::canonicalize(root).expect("the scan fixture has one filesystem identity")
 }
 
@@ -10940,10 +10941,13 @@ fn update_changed_protects_external_edits_unrecorded_files_and_originals(cx: &mu
     let written = out.join("shot-0.webp");
     std::fs::create_dir_all(&out).unwrap();
     std::fs::write(&written, b"unrecorded").unwrap();
-    std::fs::File::open(&written)
-        .unwrap()
+    // Windows requires write access to backdate the unrecorded output.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&written)
+        .expect("the unrecorded output opens without truncation")
         .set_modified(std::time::UNIX_EPOCH)
-        .unwrap();
+        .expect("the unrecorded output is older than the source");
     audit.update(cx, |audit, cx| audit.update_changed(cx));
     cx.run_until_parked();
     assert_eq!(std::fs::read(&written).unwrap(), b"unrecorded");
