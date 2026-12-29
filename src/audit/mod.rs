@@ -20,9 +20,12 @@ mod state;
 mod statusbar;
 mod studio_actions;
 mod table;
+mod test_strip;
 #[cfg(test)]
 mod tests;
 mod toolbar;
+mod weight_map;
+
 #[cfg(feature = "updater")]
 mod updates;
 mod view;
@@ -78,6 +81,20 @@ use gpui_kit::{
     ScrollStrategy, UniformListScrollHandle, Window, div, img, prelude::*, px, rgb, rgba,
     uniform_list,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuditView {
+    List,
+    Grid,
+    WeightMap,
+    TestStrip,
+}
+
+impl AuditView {
+    fn gallery(self) -> bool {
+        matches!(self, Self::Grid | Self::WeightMap)
+    }
+}
 
 struct ErrorToast;
 
@@ -686,8 +703,8 @@ pub(crate) struct Audit {
     /// The last quality the slider was set to, so turning Lossless off goes back to
     /// where you were rather than to an arbitrary default.
     slider_quality: f32,
-    /// List or gallery.
-    grid: bool,
+    view: AuditView,
+    strip: test_strip::Strip,
     /// The gallery scroll state survives renders so a width transition can reset it.
     gallery_scroll: UniformListScrollHandle,
     /// The settings rail scrolls the review card into view when export opens.
@@ -2583,8 +2600,7 @@ pub(crate) fn build_audit(
             },
         )
         .detach();
-        // Dragging the slider is the only thing that changes quality now,
-        // so results from the old value stop being true the moment it moves.
+        // Results from the old quality stop being true the moment the slider moves.
         cx.subscribe(
             &quality_slider,
             |audit: &mut Audit, _, event: &SliderEvent, cx| {
@@ -2721,7 +2737,12 @@ pub(crate) fn build_audit(
             cursor_redraw_pending: false,
             anchor: 0,
             slider_quality: quality.0.unwrap_or(80.),
-            grid,
+            view: if grid {
+                AuditView::Grid
+            } else {
+                AuditView::List
+            },
+            strip: Default::default(),
             gallery_scroll: UniformListScrollHandle::new(),
             rail_scroll: ScrollHandle::new(),
             result_strip_scroll: ScrollHandle::new(),

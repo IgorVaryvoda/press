@@ -29,6 +29,10 @@ const ICONS: &[(&str, &[u8])] = icons![
     "studio/product-lifestyle",
     "panel-left-filled",
     "panel-right-filled",
+    "view-list",
+    "view-grid",
+    "view-map",
+    "view-strip",
     "house",
 ];
 

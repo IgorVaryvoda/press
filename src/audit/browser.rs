@@ -81,6 +81,7 @@ impl Audit {
 
     pub(super) fn browser_persistent(&self, window: &Window) -> bool {
         self.batch_size.is_none()
+            && self.view != AuditView::TestStrip
             && !self.browser_collapsed
             && f32::from(window.viewport_size().width) >= SIDEBAR_MIN_WINDOW_WIDTH
     }
@@ -95,7 +96,9 @@ impl Audit {
 
     pub(super) fn toggle_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.batch_size.is_none() && !self.converting {
-            if f32::from(window.viewport_size().width) >= SIDEBAR_MIN_WINDOW_WIDTH {
+            if self.view != AuditView::TestStrip
+                && f32::from(window.viewport_size().width) >= SIDEBAR_MIN_WINDOW_WIDTH
+            {
                 self.browser_collapsed = !self.browser_collapsed;
                 self.browser_overlay = false;
                 if self.browser_collapsed {

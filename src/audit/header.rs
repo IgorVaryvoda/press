@@ -8,6 +8,16 @@ fn crumbs_after_root(path: &Path) -> bool {
         .is_some_and(|parent| parent.parent().is_none())
 }
 
+fn view_item(view: Option<AuditView>) -> (&'static str, Icon) {
+    match view {
+        Some(AuditView::List) => ("List", Icon::default().path("icons/view-list.svg")),
+        Some(AuditView::Grid) => ("Grid", Icon::default().path("icons/view-grid.svg")),
+        Some(AuditView::WeightMap) => ("Weight map", Icon::default().path("icons/view-map.svg")),
+        Some(AuditView::TestStrip) => ("Test strip", Icon::default().path("icons/view-strip.svg")),
+        None => ("Sirv", Icon::new(IconName::Globe)),
+    }
+}
+
 impl Audit {
     /// What a scan left out. The status bar owns the folder totals, so this
     /// renders there, muted after the counts; empty when nothing was skipped,
@@ -205,25 +215,101 @@ impl Audit {
 
     /// Switching list/gallery refills the thumbnail cache: the list needs 96 px
     /// thumbs, the gallery 224 px. One cache, refilled on this rare switch.
-    pub(super) fn set_grid(&mut self, grid: bool, cx: &mut Context<Self>) {
-        if grid == self.grid {
+    pub(super) fn set_view(&mut self, view: AuditView, cx: &mut Context<Self>) {
+        if view == self.view {
             return;
         }
-        self.grid = grid;
-        self.thumbs.clear();
-        self.requested.clear();
-        self.thumb_queue.clear();
-        self.thumb_order.clear();
+        if view.gallery() != self.view.gallery() {
+            self.thumbs.clear();
+            self.requested.clear();
+            self.thumb_queue.clear();
+            self.thumb_order.clear();
+        }
+        if view == AuditView::TestStrip {
+            self.strip.previous_sidebar = self.sidebar_open;
+            self.sidebar_open = false;
+        } else if self.view == AuditView::TestStrip {
+            self.sidebar_open |= self.strip.previous_sidebar;
+        }
+        self.view = view;
+        self.gallery_columns = None;
+        self.gallery_visible = 0..0;
+        self.gallery_scroll = UniformListScrollHandle::new();
         self.marquee = None;
         self.selection_bounds.borrow_mut().clear();
         cx.notify();
+    }
+
+    fn view_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        // Sirv overlays the local view. Closing the comparison with Escape
+        // must still return to the same gallery or strip.
+        let active = (!self.sirv_split_shown()).then_some(self.view);
+        let paired = self.sirv_pairing.is_some();
+        let source = cx.weak_entity();
+        let (label, icon) = view_item(active);
+        div()
+            .flex_shrink_0()
+            .debug_selector(|| "view-menu".into())
+            .child(
+                Button::new("view-menu")
+                    .small()
+                    .outline()
+                    .w(px(132.))
+                    .accessibility_label(format!("Change view, currently {label}"))
+                    .tooltip("Change view")
+                    .icon(icon)
+                    .child(div().flex_1().text_size(px(13.)).child(label))
+                    .dropdown_caret(true)
+                    .disabled(self.converting)
+                    .dropdown_menu(move |menu, _, _| {
+                        let mut menu = menu
+                            .min_w(px(174.))
+                            .check_side(gpui_kit::component::Side::Right);
+                        for view in [
+                            Some(AuditView::List),
+                            Some(AuditView::Grid),
+                            Some(AuditView::WeightMap),
+                            Some(AuditView::TestStrip),
+                            None,
+                        ] {
+                            if view.is_none() {
+                                if !paired {
+                                    break;
+                                }
+                                menu = menu.separator();
+                            }
+                            let (name, icon) = view_item(view);
+                            let source = source.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(name)
+                                    .icon(icon)
+                                    .checked(active == view)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = source.update(cx, |audit, cx| {
+                                            if audit.converting
+                                                || (view.is_none() && audit.sirv_pairing.is_none())
+                                            {
+                                                return;
+                                            }
+                                            audit.set_sirv_split(view.is_none(), cx);
+                                            if let Some(view) = view {
+                                                audit.set_view(view, cx);
+                                            }
+                                            window.focus(&audit.focus, cx);
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    })
+                    .anchor(gpui_kit::Anchor::TopRight),
+            )
     }
 
     /// Which folder this is, how to get to another one, and the two controls
     /// that narrow the list. One row: the second strip was carrying a filter box
     /// and two chips across the whole window, and cost the list forty pixels.
     pub(super) fn header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let split = self.sirv_split_shown();
         let browser_open = self.browser_persistent(window) || self.browser_overlay;
         let breadcrumb_source = cx.entity().downgrade();
         let mut breadcrumb_parts = self.breadcrumb_parts();
@@ -363,10 +449,7 @@ impl Audit {
         let open_disabled = self.converting;
         let scope_checked = self.include_subfolders;
         let scope_disabled = self.converting || self.single_file;
-        // The way into Sirv while nothing is paired. Paired, the Sirv bar
-        // names both folders and holds Change folder and Unpair, and the view
-        // switch's Sirv segment opens the comparison: a second "Sirv" here
-        // did the segment's job under another shape.
+        // Once paired, the view menu opens the side-by-side comparison.
         let sirv = self.sirv_pairing.is_none().then(|| {
             div().debug_selector(|| "sirv-pair-header".into()).child(
                 Button::new("sirv-pair-header")
@@ -568,7 +651,7 @@ impl Audit {
             // below 900px, where the path needs the room more than the filter.
             .child(
                 div()
-                    .w(px(if width < 900. { 205. } else { 242. }))
+                    .w(px(if width < 900. { 186. } else { 242. }))
                     .flex()
                     .items_center()
                     .flex_shrink_0()
@@ -582,53 +665,7 @@ impl Audit {
                         ),
                     ),
             )
-            // One segmented control, List | Grid, like the format group in
-            // the panel. The single button wore a burger icon in list view,
-            // which read as a menu; the icon set has no list or grid glyph.
-            .child(
-                ButtonGroup::new("view")
-                    .small()
-                    .outline()
-                    .compact()
-                    .children(
-                        [
-                            Some(
-                                toolbar::segment("view-list", "List", !self.grid && !split)
-                                    .debug_selector(|| "view-list".into())
-                                    .tooltip("Show the audit as a list")
-                                    .disabled(self.converting),
-                            ),
-                            Some(
-                                toolbar::segment("view-grid", "Grid", self.grid && !split)
-                                    .debug_selector(|| "view-grid".into())
-                                    .tooltip("Show the images as a gallery")
-                                    .disabled(self.converting),
-                            ),
-                            // Paired, the comparison is the third way to look
-                            // at the folder, and List or Grid leaves it.
-                            self.sirv_pairing.is_some().then(|| {
-                                toolbar::segment("view-sirv", "Sirv", split)
-                                    .debug_selector(|| "view-sirv".into())
-                                    .tooltip("This folder and Sirv side by side")
-                                    .disabled(self.converting)
-                            }),
-                        ]
-                        .into_iter()
-                        .flatten(),
-                    )
-                    .on_click(cx.listener(|audit, clicked: &Vec<usize>, _, cx| {
-                        if audit.converting {
-                            return;
-                        }
-                        match clicked.first() {
-                            Some(2) => audit.set_sirv_split(true, cx),
-                            choice => {
-                                audit.set_sirv_split(false, cx);
-                                audit.set_grid(choice == Some(&1), cx);
-                            }
-                        }
-                    })),
-            )
+            .child(self.view_menu(cx))
             .child(
                 div()
                     .flex_shrink_0()

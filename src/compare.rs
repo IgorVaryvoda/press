@@ -250,14 +250,38 @@ pub fn round_trip(
     avif_speed: u8,
 ) -> Result<RoundTrip, Failure> {
     let source = convert::prepare(path, max_edge)?;
-    let (format, encoded, warning) =
-        convert::encode_prepared(&source, path, format, quality, avif_speed)?;
-    let converted = crate::scan::decode_bytes(&encoded).ok_or(Failure::Failed)?;
+    let preview = preview_prepared(&source, path, format, quality, avif_speed)?;
     Ok(RoundTrip {
         source,
-        converted,
-        converted_bytes: encoded.len() as u64,
+        converted: preview.image,
+        converted_bytes: preview.bytes,
+        format: preview.format,
+        warning: preview.warning,
+    })
+}
+
+pub struct EncodedPreview {
+    pub format: Format,
+    pub image: image::DynamicImage,
+    pub bytes: u64,
+    pub warning: Option<convert::Warning>,
+}
+
+/// A test strip decodes and resizes the source once for all of its qualities.
+pub fn preview_prepared(
+    source: &crate::scan::DecodedSource,
+    path: &Path,
+    format: Format,
+    quality: Quality,
+    avif_speed: u8,
+) -> Result<EncodedPreview, Failure> {
+    let (format, encoded, warning) =
+        convert::encode_prepared(source, path, format, quality, avif_speed)?;
+    let converted = crate::scan::decode_bytes(&encoded).ok_or(Failure::Failed)?;
+    Ok(EncodedPreview {
         format,
+        image: converted,
+        bytes: encoded.len() as u64,
         warning,
     })
 }

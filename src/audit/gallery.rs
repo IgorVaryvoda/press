@@ -16,7 +16,7 @@ const GALLERY_SORTS: [(Column, &str); 5] = [
 ];
 
 impl Audit {
-    pub(super) fn gallery_sort_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn gallery_sort_bar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .debug_selector(|| "gallery-sort".into())
             .flex()
@@ -57,6 +57,45 @@ impl Audit {
                             return;
                         };
                         audit.set_sort(*column, cx);
+                    })),
+            )
+            .when(self.view == AuditView::WeightMap && width >= 550., |bar| {
+                bar.child(div().flex_1()).child(
+                    div()
+                        .text_color(cx.theme().muted_foreground)
+                        .text_size(px(11.))
+                        .child(if self.visible.len() > weight_map::BAND {
+                            format!("File size · groups of {}", weight_map::BAND)
+                        } else {
+                            "Area by file size".into()
+                        }),
+                )
+            })
+    }
+
+    pub(super) fn image_tick(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let entry = &self.entries[index];
+        let ticked = self.selected.contains(&index);
+        div()
+            .debug_selector(move || format!("grid-checkbox-{index}"))
+            .on_key_down(cx.listener(|_, event, _, cx| {
+                if is_checkbox_activation_key(event) {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                Checkbox::new(("tile-tick", index))
+                    .accessibility_label(entry_label(&self.root, self.show_parent(), entry))
+                    .checked(ticked)
+                    .on_click(cx.listener(move |audit, _: &bool, _, cx| {
+                        cx.stop_propagation();
+                        if audit.converting {
+                            return;
+                        }
+                        if !audit.selected.remove(&index) {
+                            audit.selected.insert(index);
+                        }
+                        audit.selection_changed(cx);
                     })),
             )
     }
@@ -156,31 +195,7 @@ impl Audit {
                             .bg(cx.theme().background.opacity(0.9))
                             .border_1()
                             .border_color(cx.theme().border)
-                            .debug_selector(move || format!("grid-checkbox-{index}"))
-                            .on_key_down(cx.listener(|_, event, _, cx| {
-                                if is_checkbox_activation_key(event) {
-                                    cx.stop_propagation();
-                                }
-                            }))
-                            .child(
-                                Checkbox::new(("tile-tick", index))
-                                    .accessibility_label(entry_label(
-                                        &self.root,
-                                        self.show_parent(),
-                                        entry,
-                                    ))
-                                    .checked(ticked)
-                                    .on_click(cx.listener(move |audit, _: &bool, _, cx| {
-                                        cx.stop_propagation();
-                                        if audit.converting {
-                                            return;
-                                        }
-                                        if !audit.selected.remove(&index) {
-                                            audit.selected.insert(index);
-                                        }
-                                        audit.selection_changed(cx);
-                                    })),
-                            ),
+                            .child(self.image_tick(index, cx)),
                     )
                     // One row owns the bottom of the picture. Both of these used
                     // to be positioned into the same band from opposite sides,

@@ -1348,6 +1348,7 @@ impl Render for Audit {
                 .child("Applying update… Press will restart when it is ready.")
                 .into_any_element();
         }
+        self.sync_strip(cx);
         let count = if self.sirv_scope == Some(SirvScope::OnlyRemote) {
             self.sirv_remote_only.len()
         } else {
@@ -1379,7 +1380,8 @@ impl Render for Audit {
                 ref output => output.clone(),
             },
             include_subfolders: self.include_subfolders,
-            sidebar_collapsed: !self.sidebar_open,
+            sidebar_collapsed: !(self.sidebar_open
+                || (self.view == AuditView::TestStrip && self.strip.previous_sidebar)),
             rail_width: Some(self.rail_size),
             // Read back from the process rather than kept a second time here: the
             // speed is set once at startup and nothing in the window changes it, so
@@ -2143,6 +2145,9 @@ impl Audit {
                 )
                 .into_any_element();
         }
+        if self.view == AuditView::TestStrip {
+            return self.test_strip(window, cx);
+        }
         // The sidebar owns child navigation now; the strip that used to sit
         // here duplicated it and cost the list ~196 px.
         // The list runs to the window edge; hairlines above it, not a
@@ -2166,10 +2171,11 @@ impl Audit {
             .pb(px(panel::BAR_CLEARANCE))
             // Columns take a width, not a share, so the remainder after the
             // fixed ones has to be handed to the name column by hand.
-            .child(if self.grid {
+            .child(if self.view.gallery() {
                 // One virtualised band is one row of fixed-size tiles.
                 let (root_left, root_right) = root_horizontal_chrome(window);
-                let layout = gallery_layout(
+                let map = self.view == AuditView::WeightMap;
+                let mut layout = gallery_layout(
                     f32::from(window.viewport_size().width)
                         - self.rail_width()
                         - self.browser_width(window),
@@ -2177,11 +2183,28 @@ impl Audit {
                     root_right,
                     count,
                 );
+                let map_width = (f32::from(window.viewport_size().width)
+                    - self.rail_width()
+                    - self.browser_width(window)
+                    - root_left
+                    - root_right
+                    - 24.)
+                    .max(1.);
+                let map_height =
+                    (f32::from(window.viewport_size().height) - 210.).clamp(330., 820.);
+                if map {
+                    layout.columns = weight_map::BAND;
+                    layout.rows = count.div_ceil(layout.columns);
+                }
                 if let Some(previous) = self.gallery_columns
                     && previous != layout.columns
                 {
                     self.gallery_scroll
                         .scroll_to_item_strict(0, ScrollStrategy::Top);
+                }
+                if self.gallery_columns.is_none() && self.cursor > 0 {
+                    self.gallery_scroll
+                        .scroll_to_item(self.cursor / layout.columns, ScrollStrategy::Nearest);
                 }
                 self.gallery_columns = Some(layout.columns);
                 let gallery = uniform_list(
@@ -2191,6 +2214,14 @@ impl Audit {
                         audit.gallery_visible = range.clone();
                         range
                             .map(|band| {
+                                if map {
+                                    return audit.weight_band(
+                                        layout.band_range(band),
+                                        map_width,
+                                        map_height,
+                                        cx,
+                                    );
+                                }
                                 // A plain loop: the closure form borrows `audit`
                                 // mutably for `request_thumb` and immutably for
                                 // `tile`, which nested closures cannot express.
@@ -2219,7 +2250,7 @@ impl Audit {
                     .flex_col()
                     .flex_1()
                     .overflow_hidden()
-                    .child(self.gallery_sort_bar(cx))
+                    .child(self.gallery_sort_bar(map_width, cx))
                     .child({
                         let surface = self.selection_surface.clone();
                         div()

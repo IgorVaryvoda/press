@@ -2604,7 +2604,7 @@ fn grid_arrows_move_by_tile_and_band_and_shift_range_shrinks(cx: &mut TestAppCon
             .map(|index| entry(&format!("{index}.jpg"), 10, 10, 100, ImageFormat::Jpeg))
             .collect();
         audit.visible = (0..7).collect();
-        audit.grid = true;
+        audit.view = AuditView::Grid;
         audit.gallery_columns = Some(3);
         audit.cursor = 0;
         audit.anchor = 0;
@@ -2633,7 +2633,7 @@ fn gallery_thumbs_follow_the_virtual_range(cx: &mut TestAppContext) {
     audit.update(cx, |audit, cx| {
         let first = audit.entry_at(0).unwrap();
         let third = audit.entry_at(2).unwrap();
-        audit.grid = true;
+        audit.view = AuditView::Grid;
         audit.gallery_columns = Some(2);
         audit.gallery_visible = 1..2;
 
@@ -2663,7 +2663,7 @@ fn thumbnail_overscan_never_outgrows_the_cache() {
 fn thumbnail_decodes_share_four_slots_and_cap_fallbacks_at_two(cx: &mut TestAppContext) {
     let (audit, cx) = finding_audit(cx);
     audit.update(cx, |audit, cx| {
-        audit.grid = true;
+        audit.view = AuditView::Grid;
         audit.gallery_columns = Some(1);
         audit.gallery_visible = 0..1;
         let index = audit.entry_at(0).unwrap();
@@ -3781,31 +3781,34 @@ fn clicking_a_column_label_sorts_by_that_column(cx: &mut TestAppContext) {
     });
 }
 
-/// The header's List | Grid segments switch the view and show which one is on.
+fn use_view_menu(cx: &mut gpui_kit::VisualTestContext, keys: &str) {
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let button = cx
+        .debug_bounds("view-menu")
+        .expect("the header offers a view menu");
+    cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_keystrokes(keys);
+    cx.run_until_parked();
+}
+
 #[gpui_kit::test]
-fn the_view_segments_switch_between_list_and_gallery(cx: &mut TestAppContext) {
+fn the_view_menu_keeps_its_place_and_escape_keeps_the_current_view(cx: &mut TestAppContext) {
     let (audit, cx) = finding_audit(cx);
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    audit.read_with(cx, |audit, _| {
-        assert!(!audit.grid, "the audit opens as a list")
-    });
-
-    let grid = cx
-        .debug_bounds("view-grid")
-        .expect("the header offers the gallery segment");
-    cx.simulate_click(grid.center(), gpui_kit::Modifiers::none());
-    audit.read_with(cx, |audit, _| {
-        assert!(audit.grid, "the Grid segment opens the gallery")
-    });
-
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    let list = cx
-        .debug_bounds("view-list")
-        .expect("the header offers the list segment");
-    cx.simulate_click(list.center(), gpui_kit::Modifiers::none());
-    audit.read_with(cx, |audit, _| {
-        assert!(!audit.grid, "the List segment returns to the list")
-    });
+    cx.simulate_resize(size(px(760.), px(640.)));
+    cx.run_until_parked();
+    let button = cx.debug_bounds("view-menu").unwrap();
+    assert!(button.right() < cx.debug_bounds("operations-sidebar-toggle").unwrap().left());
+    audit.read_with(cx, |audit, _| assert_eq!(audit.view, AuditView::List));
+    use_view_menu(cx, "down down enter");
+    audit.read_with(cx, |audit, _| assert_eq!(audit.view, AuditView::Grid));
+    use_view_menu(cx, "down escape");
+    audit.read_with(cx, |audit, _| assert_eq!(audit.view, AuditView::Grid));
+    use_view_menu(cx, "down down down enter");
+    audit.read_with(cx, |audit, _| assert_eq!(audit.view, AuditView::WeightMap));
+    assert_eq!(cx.debug_bounds("view-menu").unwrap(), button);
+    use_view_menu(cx, "down enter");
+    audit.read_with(cx, |audit, _| assert_eq!(audit.view, AuditView::List));
 }
 
 #[gpui_kit::test]
@@ -5609,7 +5612,7 @@ fn opening_another_large_folder_resets_table_scroll(cx: &mut gpui_kit::TestAppCo
 
 /// An audit over a folder of real files, so a conversion has something to decode,
 /// encode and write. Opening the folder is what ticks every row.
-fn convertible_audit(
+pub(super) fn convertible_audit(
     count: usize,
     cx: &mut TestAppContext,
 ) -> (gpui_kit::Entity<Audit>, &mut gpui_kit::VisualTestContext) {
@@ -8172,7 +8175,7 @@ fn a_failed_tile_carries_the_badge_the_list_row_does(cx: &mut TestAppContext) {
         audit.visible = vec![0];
         audit.selected = HashSet::from([0]);
         audit.format = Format::Same;
-        audit.grid = true;
+        audit.view = AuditView::Grid;
         audit.start_conversion(cx);
     });
     cx.run_until_parked();
@@ -8492,8 +8495,6 @@ fn the_unpaired_header_sirv_button_opens_the_browser(cx: &mut TestAppContext) {
     });
 }
 
-/// Paired, the same header button stays put and reads selected, so the
-/// paired state is visible above the reconciliation strip.
 #[gpui_kit::test]
 fn a_paired_header_shows_sirv_once_as_a_view(cx: &mut TestAppContext) {
     let (audit, cx) = finding_audit(cx);
@@ -8505,8 +8506,9 @@ fn a_paired_header_shows_sirv_once_as_a_view(cx: &mut TestAppContext) {
     // The pairing stays in sight through the Sirv bar and the view switch;
     // the pair button would only say "Sirv" a second time.
     assert!(cx.debug_bounds("sirv-reconciliation").is_some());
-    assert!(cx.debug_bounds("view-sirv").is_some());
     assert!(cx.debug_bounds("sirv-pair-header").is_none());
+    use_view_menu(cx, "up enter");
+    audit.read_with(cx, |audit, _| assert!(audit.sirv_split_shown()));
 }
 
 fn sirv_folder(filename: &str) -> sirv::Node {
@@ -8795,11 +8797,8 @@ fn the_split_view_lines_up_both_sides_and_follows_the_filters(cx: &mut TestAppCo
         );
     });
 
-    // Paired, the view switch's Sirv segment opens the comparison.
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    let button = cx.debug_bounds("view-sirv").unwrap();
-    cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
-    cx.run_until_parked();
+    // Pairing adds Sirv at the end of the view menu.
+    use_view_menu(cx, "up enter");
     assert!(cx.debug_bounds("sirv-split").is_some());
     audit.read_with(cx, |audit, _| {
         assert!(audit.sirv_browser.is_none());
@@ -8963,21 +8962,18 @@ fn list_and_grid_leave_the_sirv_view_and_escape_closes_it(cx: &mut TestAppContex
         audit.set_sirv_split(true, cx);
     });
     cx.run_until_parked();
-    // Paired, the view switch has a third segment, and it is the lit one.
-    assert!(cx.debug_bounds("view-sirv").is_some());
     assert!(cx.debug_bounds("sirv-split").is_some());
 
     // Grid is a view like the comparison: choosing it leaves the comparison.
-    let grid = cx.debug_bounds("view-grid").unwrap();
-    cx.simulate_click(grid.center(), gpui_kit::Modifiers::none());
-    cx.run_until_parked();
+    use_view_menu(cx, "down down enter");
     assert!(cx.debug_bounds("sirv-split").is_none());
-    audit.read_with(cx, |audit, _| assert!(audit.grid && !audit.sirv_split));
+    audit.read_with(cx, |audit, _| {
+        assert!(audit.view == AuditView::Grid && !audit.sirv_split)
+    });
 
     // Back in, Escape with nothing ticked closes it again.
-    let sirv = cx.debug_bounds("view-sirv").unwrap();
-    cx.simulate_click(sirv.center(), gpui_kit::Modifiers::none());
-    cx.run_until_parked();
+    use_view_menu(cx, "up enter");
+    audit.read_with(cx, |audit, _| assert!(audit.sirv_split_shown()));
     audit.update_in(cx, |audit, window, cx| window.focus(&audit.focus, cx));
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
@@ -9199,7 +9195,11 @@ fn keyboard_help_renders_and_owns_list_input(cx: &mut TestAppContext) {
     let (audit, cx) = finding_audit(cx);
     for grid in [false, true] {
         audit.update_in(cx, |audit, window, cx| {
-            audit.grid = grid;
+            audit.view = if grid {
+                AuditView::Grid
+            } else {
+                AuditView::List
+            };
             audit.selected = [0].into_iter().collect();
             audit.cursor = 0;
             window.focus(&audit.focus, cx);
@@ -9242,7 +9242,11 @@ fn dialog_pointer_input_cannot_change_the_covered_audit(cx: &mut TestAppContext)
     for grid in [false, true] {
         for sirv in [false, true] {
             audit.update_in(cx, |audit, window, cx| {
-                audit.grid = grid;
+                audit.view = if grid {
+                    AuditView::Grid
+                } else {
+                    AuditView::List
+                };
                 audit.selected = [0].into_iter().collect();
                 audit.cursor = 0;
                 if sirv {
@@ -11102,5 +11106,41 @@ fn a_ticked_control_fills_with_the_apps_blue_and_not_its_tick_colour(cx: &mut Te
             theme.table_even,
             "the table paints the app's zebra, not the stock one"
         );
+    });
+}
+
+#[gpui_kit::test]
+fn weight_map_and_test_strip_share_selection_and_the_conversion_quality(cx: &mut TestAppContext) {
+    let (audit, cx) = convertible_audit(3, cx);
+    let click = |selector: &'static str, cx: &mut gpui_kit::VisualTestContext| {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        cx.simulate_click(bounds.center(), gpui_kit::Modifiers::none());
+    };
+    use_view_menu(cx, "down down down enter");
+    click("weight-1", cx);
+    audit.read_with(cx, |audit, _| {
+        assert_eq!(audit.view, AuditView::WeightMap);
+        assert_eq!(audit.selected, HashSet::from([1]));
+    });
+    use_view_menu(cx, "up enter");
+    settle_estimate(cx);
+    click("strip-q60", cx);
+    audit.read_with(cx, |audit, _| {
+        assert_eq!(audit.view, AuditView::TestStrip);
+        assert_eq!(audit.entry_at(audit.cursor), Some(1));
+        assert_eq!(audit.selected, HashSet::from([1]));
+        assert_eq!(audit.quality, Quality::lossy(60.));
+        assert_eq!(audit.slider_quality, 60.);
+        assert!(!audit.sidebar_open);
+        assert!(!audit.root.join(scan::OUTPUT_DIR).exists());
+    });
+    use_view_menu(cx, "down down enter");
+    audit.read_with(cx, |audit, _| {
+        assert!(audit.sidebar_open);
+        assert_eq!(audit.selected, HashSet::from([1]));
+        assert_eq!(audit.quality, Quality::lossy(60.));
     });
 }

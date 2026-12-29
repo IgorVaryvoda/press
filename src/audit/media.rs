@@ -153,7 +153,7 @@ impl Audit {
     }
 
     fn thumb_edge(&self) -> u32 {
-        if self.grid {
+        if self.view.gallery() {
             thumbs::THUMB_EDGE
         } else {
             thumbs::TABLE_THUMB_EDGE
@@ -165,7 +165,7 @@ impl Audit {
     }
 
     fn thumb_visible_rows(&self, cx: &App) -> std::ops::Range<usize> {
-        if self.grid {
+        if self.view != AuditView::List {
             let columns = self.gallery_columns.unwrap_or(1).max(1);
             self.gallery_visible.start.saturating_mul(columns)
                 ..self
@@ -227,7 +227,7 @@ impl Audit {
             cx.background_executor().timer(THUMB_REDRAW_DELAY).await;
             let _ = this.update(cx, |audit, cx| {
                 audit.thumb_notify_pending = false;
-                if audit.grid {
+                if audit.view != AuditView::List {
                     cx.notify();
                 } else if let Some(table) = audit.table.clone() {
                     table.update(cx, |_, cx| cx.notify());
@@ -258,7 +258,7 @@ impl Audit {
     /// itself. The backup is the before side; anywhere else the audited file
     /// still is. Anything that is not a conversion compares against the file
     /// the audit listed.
-    fn comparison_source(&self, index: usize, converted: bool) -> Option<PathBuf> {
+    pub(super) fn comparison_source(&self, index: usize, converted: bool) -> Option<PathBuf> {
         let entry = self.entries.get(index)?;
         if !converted {
             return Some(entry.path.clone());

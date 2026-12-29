@@ -343,7 +343,7 @@ pub(crate) fn drawable_from_bytes(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     Some(drawable(reader.decode().ok()?.to_rgba8()))
 }
 
-fn drawable(thumbnail: RgbaImage) -> Arc<RenderImage> {
+pub(crate) fn drawable(thumbnail: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(vec![Frame::new(to_bgra(thumbnail))]))
 }
 

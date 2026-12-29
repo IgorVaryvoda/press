@@ -762,7 +762,7 @@ impl Audit {
     }
 
     fn redraw_cursor(&mut self, cx: &mut Context<Self>) {
-        if self.grid {
+        if self.view != AuditView::List {
             let columns = self.gallery_columns.unwrap_or(1).max(1);
             self.gallery_scroll
                 .scroll_to_item_strict(self.cursor / columns, ScrollStrategy::Nearest);
@@ -810,7 +810,7 @@ impl Audit {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let stride = if self.grid {
+        let stride = if self.view != AuditView::List {
             self.gallery_columns.unwrap_or(1).max(1) as isize
         } else {
             1
@@ -911,7 +911,7 @@ impl Audit {
             .map(|bounds| f32::from(bounds.origin.y))
             .fold(f32::INFINITY, f32::min);
         if item_bounds.is_empty()
-            || (!self.grid && f32::from(event.position.y) < first_item_top)
+            || (self.view == AuditView::List && f32::from(event.position.y) < first_item_top)
             || item_bounds
                 .values()
                 .any(|bounds| bounds.contains(&event.position))

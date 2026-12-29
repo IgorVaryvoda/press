@@ -325,12 +325,34 @@ When a size budget is set, the comparison downscales the *original* side too. Ho
 a 6400px source against a 1600px export would measure the resize, not the
 compression, and the resize is not the part you need to eyeball.
 
-### Two views
+### Audit views
+
+Open the view menu beside the filter box. The button shows the current view.
+Choose **List**, **Grid**, **Weight map** or **Test strip**. When you pair a
+Sirv folder, choose **Sirv** to compare the two folders side by side.
 
 **Grid** switches the list for a gallery of tiles, virtualised the same way — a folder
 of 5,700 images decodes only the tiles on screen. `--grid` opens straight into it.
 
 ![Press 0.6.6 showing six selected product-photo exports in the gallery](docs/gallery.webp)
+
+**Weight map** sizes each tile by the original file size. Each group of up to 12
+images has its own scale. A minimum tile size keeps small files clickable.
+Sort by **File size** to see the largest files first. Hover for the filename
+and size, or double-click to open the preview.
+
+![Weight map showing twelve product photos sized by file weight](docs/weight-map.webp)
+
+**Test strip** shows the current image beside a real encode. Compare the same
+detail at qualities 40, 60, 80 and 90. Click a sample to set the conversion
+quality for the selection. Double-click a detail to zoom in, then drag either
+pane to pan both. Each size is for the whole encoded file at the chosen output
+dimensions. Previews over 2,048 pixels on the long edge are scaled for display.
+The full comparison remains available with Enter.
+
+![Test strip comparing four WebP quality settings on the same detail](docs/test-strip.webp)
+
+Switching views keeps the selection. Previewing writes no output files.
 
 ### Before you convert
 
