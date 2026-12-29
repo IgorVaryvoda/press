@@ -682,16 +682,12 @@ impl Audit {
                             .get(index)
                             .map(|entry| entry_label(&self.root, self.show_parent(), entry))
                             .unwrap_or_default();
-                        let saving = match (
-                            self.entries.get(index).map(|entry| entry.bytes),
-                            self.results.get(&index),
-                        ) {
-                            (Some(before), Some(after)) if before > 0 => {
-                                let delta = before as f32 - *after as f32;
-                                Some(delta / before as f32 * 100.)
-                            }
-                            _ => None,
-                        };
+                        let saving = self.results.get(&index).and_then(|result| {
+                            let before = result.source_bytes;
+                            (before > 0).then(|| {
+                                (before as f32 - result.bytes as f32) / before as f32 * 100.
+                            })
+                        });
                         div()
                             .id(("result-tile", index))
                             .flex()
@@ -886,18 +882,16 @@ impl Audit {
                                 audit.open_compare(index, cx);
                             }))
                     }))
-                    .children(
-                        (previewing && self.result_paths.contains_key(&index)).then(|| {
-                            Button::new("preview-result")
-                                .small()
-                                .outline()
-                                .label("See result")
-                                .tooltip("Compare the existing output with its original")
-                                .on_click(cx.listener(move |audit, _, _, cx| {
-                                    audit.open_result(index, cx);
-                                }))
-                        }),
-                    )
+                    .children((previewing && self.results.contains_key(&index)).then(|| {
+                        Button::new("preview-result")
+                            .small()
+                            .outline()
+                            .label("See result")
+                            .tooltip("Compare the existing output with its original")
+                            .on_click(cx.listener(move |audit, _, _, cx| {
+                                audit.open_result(index, cx);
+                            }))
+                    }))
                     // A file that already exists wants opening, not converting
                     // again — and the folder is the thing you actually go to.
                     .children(comparison.produced_by.map(|_| {

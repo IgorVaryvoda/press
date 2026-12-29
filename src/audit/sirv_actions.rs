@@ -654,7 +654,7 @@ impl Audit {
             formats.insert(delivered.format.as_str());
             converted = converted
                 .zip(self.results.get(&index))
-                .map(|(sum, bytes)| sum + bytes);
+                .map(|(sum, result)| sum + result.bytes);
         }
         (count > 0).then(|| DeliverySummary {
             count,
@@ -1441,23 +1441,20 @@ impl Audit {
     /// keeps its row, losing only what described the old bytes.
     pub(super) fn adopt_pulled_entry(&mut self, entry: Entry) {
         if let Some(index) = self.entries.iter().position(|old| old.path == entry.path) {
-            // The run's totals counted the old bytes and their output.
-            if let Some(output) = self.results.remove(&index) {
-                self.converted_totals.0 = self
-                    .converted_totals
-                    .0
-                    .saturating_sub(self.entries[index].bytes);
-                self.converted_totals.1 = self.converted_totals.1.saturating_sub(output);
-            }
+            self.remove_result(index);
             self.entries[index] = entry;
             self.thumbs.remove(&index);
             self.requested.remove(&index);
-            self.result_paths.remove(&index);
             if self.failures.remove(&index).is_some() {
                 self.failure_summary = named(self.failure_names().into_iter());
             }
             if self.warnings.remove(&index).is_some() {
                 self.warning_summary = named(self.warning_names().into_iter());
+            }
+            if (self.finding == Some(Finding::Larger) && self.larger_outputs == 0)
+                || (self.finding == Some(Finding::Failed) && self.failures.is_empty())
+            {
+                self.finding = None;
             }
             self.completed_outputs.retain(|(done, _)| *done != index);
         } else {

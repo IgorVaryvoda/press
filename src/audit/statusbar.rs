@@ -5,7 +5,7 @@ use super::*;
 impl Audit {
     /// One sentence for a finished run, toasted once on completion so the
     /// outcome survives the results view closing.
-    pub(super) fn conversion_summary(&self) -> String {
+    pub(super) fn conversion_summary(&self, format: Format) -> String {
         let (before, after) = self.converted_totals();
         let delta = before.abs_diff(after);
         format!(
@@ -16,7 +16,7 @@ impl Audit {
             } else {
                 "images"
             },
-            self.format.display(),
+            format.display(),
             format_bytes(delta),
             if after > before { "larger" } else { "saved" },
             self.output.label(),
@@ -104,11 +104,10 @@ impl Audit {
     /// plan — and the plan beside the selection, never instead of it.
     pub(super) fn status_right(&self) -> String {
         if self.converting {
-            let done = self.results.len() + self.failures.len();
-            let total = self
-                .active_target_count
-                .unwrap_or_else(|| self.target_count());
-            return format!("{done} of {total} converting");
+            return match self.active_pass {
+                Some(pass) => format!("{} of {} converting", pass.done, pass.total),
+                None => "Checking outputs…".into(),
+            };
         }
         // A run's failures outlive the selection that started it, and that
         // selection is still ticked when the run ends. Printed only when
@@ -212,6 +211,7 @@ impl Audit {
             .iter()
             .map(|(finding, _, _)| match finding {
                 Finding::Failed => self.failures.len(),
+                Finding::Larger => self.larger_outputs,
                 Finding::Heavy => self.heavy,
                 Finding::Mislabelled => self.mislabelled,
             })

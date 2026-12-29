@@ -2165,6 +2165,7 @@ fn queue_run<'a>(
         planned: Vec::with_capacity(entries.len()),
         skipped: Vec::new(),
     };
+    let index = skip_existing.then(|| manifest.index(root, out_dir));
     for (entry, plan) in entries.iter().zip(planned) {
         let current = if skip_existing {
             plan.as_deref().ok().and_then(|written| {
@@ -2182,8 +2183,9 @@ fn queue_run<'a>(
         // A record at other settings is a stale file at this run's settings, so
         // only a matching record skips. An edited file is not the run's file at
         // all: rebuilding would eat the edit, so it keeps the legacy skip.
-        let record = relative_pair(root, out_dir, &entry.path, written)
-            .and_then(|(source, output)| manifest.latest(&source, &output));
+        let record = index
+            .as_ref()
+            .and_then(|index| index.get(&entry.path, written));
         let (matches, stale) = match record {
             Some(record) if record.installed(written) => {
                 let same = match &record.recipe {
@@ -2247,20 +2249,6 @@ fn queue_run<'a>(
         });
     }
     queued
-}
-
-/// This source and output as manifest-relative paths, when both sit under the
-/// roots the run was planned against.
-fn relative_pair(
-    root: &Path,
-    out_dir: &Path,
-    source: &Path,
-    written: &Path,
-) -> Option<(PathBuf, PathBuf)> {
-    Some((
-        source.strip_prefix(root).ok()?.to_path_buf(),
-        written.strip_prefix(out_dir).ok()?.to_path_buf(),
-    ))
 }
 
 /// Project what a run would write, by encoding a sample of it in memory.
@@ -2498,7 +2486,7 @@ fn convert_headless(
             let mut totals = totals.lock();
             match converted {
                 Ok(converted) => {
-                    totals.before += entry.bytes;
+                    totals.before += converted.source_bytes;
                     totals.after += converted.bytes;
                     let warning = converted
                         .warning
@@ -2506,8 +2494,8 @@ fn convert_headless(
                     if warning.is_some() {
                         totals.warned += 1;
                     }
-                    let delta = entry.bytes as i64 - converted.bytes as i64;
-                    let percent = delta as f64 / entry.bytes.max(1) as f64 * 100.;
+                    let delta = converted.source_bytes as i64 - converted.bytes as i64;
+                    let percent = delta as f64 / converted.source_bytes.max(1) as f64 * 100.;
                     let resized = if converted.width == entry.width {
                         String::new()
                     } else {
@@ -2521,7 +2509,7 @@ fn convert_headless(
                         outln!(
                             "{:<52} {:>9} -> {:>9}  {percent:+.0}%{resized}{warning_note}",
                             entry.name(),
-                            format_bytes(entry.bytes),
+                            format_bytes(converted.source_bytes),
                             format_bytes(converted.bytes)
                         );
                     }
@@ -2530,7 +2518,7 @@ fn convert_headless(
                         status: "converted",
                         output: Some(path_text(&converted.written)),
                         planned_output: planned.map(path_text),
-                        source_bytes: entry.bytes,
+                        source_bytes: converted.source_bytes,
                         output_bytes: Some(converted.bytes),
                         width: Some(converted.width),
                         height: Some(converted.height),

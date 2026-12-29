@@ -69,6 +69,17 @@ included.
 The **Keep** format preserves each source’s format; saved presets let you reuse
 your format, quality, size limit, and AVIF speed settings.
 
+For a repeat export, select the images and choose **Update changed** next to
+**Show output** in the Convert panel. Press checks the recorded settings and the
+contents of each source and output. It creates missing files, refreshes outdated
+copies, and leaves matching outputs alone. It reports external edits and existing
+files it cannot verify. This action is unavailable when replacing originals.
+For product jobs with delivery targets, use the update control on the target row.
+
+After conversion, open **Findings** in the status bar and choose **larger after
+conversion** to review files that grew. The list and gallery show the actual
+sizes from the run.
+
 ```bash
 press                                         # empty state: pick or drop
 press ~/path/to/folder                        # audit, in a window

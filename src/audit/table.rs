@@ -527,7 +527,7 @@ impl TableDelegate for AuditTable {
         media::image_context_menu(
             self.audit.clone(),
             index,
-            state.result_paths.contains_key(&index),
+            state.results.contains_key(&index),
             state.media_commit_actions_disabled(),
             menu,
         )
@@ -681,7 +681,7 @@ impl TableDelegate for AuditTable {
                     audit.conversion_destination.as_ref(),
                     Some((Output::Replace, _))
                 )
-                .then(|| audit.result_paths.get(&index))
+                .then(|| audit.results.get(&index).map(|result| &result.written))
                 .flatten();
                 let label = match written {
                     Some(path) => path
@@ -838,15 +838,8 @@ impl TableDelegate for AuditTable {
                     slot.child(failure_badge(index, reason, narrow_result, cx))
                 })
                 .when_some(audit.results.get(&index), |slot, converted| {
-                    let saved = entry.bytes.saturating_sub(*converted);
-                    let percent = if entry.bytes == 0 {
-                        0.
-                    } else {
-                        saved as f32 / entry.bytes as f32 * 100.
-                    };
-                    // A file that grew is a real outcome, not a rounding error:
-                    // re-encoding an already-optimal JPEG usually costs bytes.
-                    let grew = *converted > entry.bytes;
+                    let percent = converted.saving_percent();
+                    let grew = converted.grew();
                     // A saving that rounds to nothing is not a saving. "−0%" in
                     // the saving green claimed a win for a file that came back
                     // the same size, which is what a PNG does under lossless.
@@ -886,7 +879,11 @@ impl TableDelegate for AuditTable {
                             .text_size(px(if narrow_result { 11. } else { 12. }))
                             .when(narrow_result, |line| line.line_height(px(13.)))
                             .text_color(cx.theme().muted_foreground)
-                            .child(result_size_text(entry.bytes, *converted, narrow_result)),
+                            .child(result_size_text(
+                                converted.source_bytes,
+                                converted.bytes,
+                                narrow_result,
+                            )),
                     )
                     // Plain coloured text, not a filled tag. Two hundred rows of
                     // saturated green block shouted over every number beside them,

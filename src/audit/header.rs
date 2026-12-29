@@ -60,6 +60,13 @@ impl Audit {
                 format!("{} failed", self.failures.len()),
             ));
         }
+        if self.larger_outputs > 0 {
+            findings.push((
+                Finding::Larger,
+                IconName::TriangleAlert,
+                format!("{} larger after conversion", self.larger_outputs),
+            ));
+        }
         if self.mislabelled > 0 {
             findings.push((
                 Finding::Mislabelled,

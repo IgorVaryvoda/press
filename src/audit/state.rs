@@ -168,7 +168,7 @@ impl Audit {
 
     pub(super) fn clear_results(&mut self) {
         self.results.clear();
-        self.result_paths.clear();
+        self.larger_outputs = 0;
         self.stopped_run = None;
         self.converted_totals = (0, 0);
         self.published_results.clear();
@@ -187,7 +187,7 @@ impl Audit {
         self.warning_summary.clear();
         // Whatever narrowed the list to them has to go too: a filter with no chip
         // left to turn it off is a list gone empty for no stated reason.
-        if self.finding == Some(Finding::Failed) {
+        if matches!(self.finding, Some(Finding::Failed | Finding::Larger)) {
             self.finding = None;
             self.refresh_visible();
         }
@@ -232,7 +232,7 @@ impl Audit {
         self.visible
             .iter()
             .copied()
-            .filter(|index| self.result_paths.contains_key(index))
+            .filter(|index| self.results.contains_key(index))
             .collect()
     }
 
@@ -250,23 +250,31 @@ impl Audit {
         }
     }
 
+    pub(super) fn remove_result(&mut self, index: usize) {
+        if let Some(previous) = self.results.remove(&index) {
+            self.converted_totals.0 -= previous.source_bytes;
+            self.converted_totals.1 -= previous.bytes;
+            self.larger_outputs -= usize::from(previous.grew());
+        }
+    }
+
     pub(super) fn record_result(
         &mut self,
         index: usize,
         format: Format,
-        bytes: u64,
-        written: PathBuf,
+        result: convert::Converted,
     ) {
         self.completed_outputs.insert((index, format));
-        self.result_paths.insert(index, written);
-        let source = self.entries.get(index).map_or(0, |entry| entry.bytes);
-        match self.results.insert(index, bytes) {
-            Some(previous) => self.converted_totals.1 = self.converted_totals.1 - previous + bytes,
-            None => {
-                self.converted_totals.0 += source;
-                self.converted_totals.1 += bytes;
-            }
+        self.remove_result(index);
+        self.converted_totals.0 += result.source_bytes;
+        self.converted_totals.1 += result.bytes;
+        self.larger_outputs += usize::from(result.grew());
+        if let Some(warning) = result.warning {
+            self.warnings.insert(index, warning.reason().to_string());
+        } else {
+            self.warnings.remove(&index);
         }
+        self.results.insert(index, result);
     }
 
     pub(super) fn refresh_target_summary(&mut self) {
@@ -430,8 +438,10 @@ impl Audit {
             })
             .filter(|(index, entry)| match finding {
                 None => true,
-                // The one finding keyed by row: what failed is a fact about the
-                // run, and the entry cannot answer it.
+                Some(Finding::Larger) => self
+                    .results
+                    .get(index)
+                    .is_some_and(convert::Converted::grew),
                 Some(Finding::Failed) => failures.contains_key(index),
                 Some(finding) => finding.holds(entry),
             })

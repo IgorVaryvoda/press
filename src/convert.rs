@@ -340,6 +340,9 @@ impl Warning {
 /// The result of re-encoding one file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Converted {
+    /// The source may have changed since the audit. Report the bytes the
+    /// encoder actually consumed alongside the output it produced.
+    pub source_bytes: u64,
     pub written: PathBuf,
     pub bytes: u64,
     /// Dimensions actually written, which differ from the source when resizing.
@@ -348,6 +351,16 @@ pub struct Converted {
     /// Set when the encoder had to adapt the source (such as flattening alpha
     /// onto white for JPEG) so callers can warn without refusing the file.
     pub warning: Option<Warning>,
+}
+
+impl Converted {
+    pub fn grew(&self) -> bool {
+        self.bytes > self.source_bytes
+    }
+
+    pub fn saving_percent(&self) -> f32 {
+        self.source_bytes.saturating_sub(self.bytes) as f32 / self.source_bytes.max(1) as f32 * 100.
+    }
 }
 
 /// Encode `image` in `format` at whatever AVIF speed the process is currently set
@@ -1108,6 +1121,9 @@ pub enum Ownership<'a> {
     /// overwritten when it is older than its source, which is the rule headless
     /// runs had before manifests existed and consumers still rely on.
     Legacy,
+    /// Incremental exports may refresh a previous Press output, but an old
+    /// timestamp alone never grants permission to overwrite an existing file.
+    Recorded,
     /// A saved plan pinned this destination when it was reviewed, and this is
     /// what it pinned. Anything else standing here now belongs to somebody
     /// else, whatever its timestamp or recipe claims.
@@ -1650,7 +1666,7 @@ fn output_guard(
     // failure lets replace mode put its original back without touching the
     // directory.
     let reviewed = match recording.ownership {
-        Ownership::Legacy => None,
+        Ownership::Legacy | Ownership::Recorded => None,
         Ownership::Planned(reviewed) => Some(reviewed),
     };
     if let Ok(metadata) = written.symlink_metadata() {
@@ -1681,6 +1697,11 @@ fn output_guard(
     // destination; batch planning already loaded the manifest once.
     let manifest = crate::manifest::load(recording.out_dir);
     let record = manifest.latest(relative_source, relative_output);
+    if recording.ownership == Ownership::Recorded
+        && record.is_none_or(|record| record.output_hash.is_none())
+    {
+        return Err(Failure::OutputChanged);
+    }
     if let Some(reviewed) = reviewed {
         return planned_guard(
             written,
@@ -2199,6 +2220,7 @@ fn convert_to_inner(
     }
 
     Ok(Converted {
+        source_bytes: prepared.identity.bytes,
         written: written.to_path_buf(),
         bytes: encoded.len() as u64,
         width,

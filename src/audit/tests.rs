@@ -17,6 +17,24 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
+impl Audit {
+    fn fixture_result(&mut self, index: usize, format: Format, bytes: u64, written: PathBuf) {
+        let entry = &self.entries[index];
+        self.record_result(
+            index,
+            format,
+            convert::Converted {
+                source_bytes: entry.bytes,
+                bytes,
+                written,
+                width: entry.width,
+                height: entry.height,
+                warning: None,
+            },
+        );
+    }
+}
+
 fn retained_scan(audit: &mut Audit) -> Arc<std::sync::atomic::AtomicBool> {
     let cancellation = ScanCancellation::new();
     let token = cancellation.token.clone();
@@ -726,7 +744,7 @@ fn opened_replace_result(
     let audit = harness.read_with(cx, |harness, _| harness.audit.clone());
     let index = audit.read_with(cx, |audit, _| audit.visible[0]);
     audit.update(cx, |audit, _| {
-        audit.result_paths.insert(index, written);
+        audit.fixture_result(index, Format::WebP, 123, written);
         audit.conversion_destination = Some((crate::settings::Output::Replace, root));
     });
     audit.update(cx, |audit, cx| audit.open_result(index, cx));
@@ -911,7 +929,7 @@ fn every_comparison_is_built_from_its_own_source(cx: &mut TestAppContext) {
             let source = audit.entries[index].path.clone();
             let written = optimized.join(source.file_name().expect("the fixture is a file"));
             std::fs::copy(&source, &written).expect("the output is written");
-            audit.result_paths.insert(index, written);
+            audit.fixture_result(index, Format::WebP, 123, written);
         }
     });
     audit.update(cx, |audit, cx| audit.open_result(first, cx));
@@ -2438,16 +2456,16 @@ fn render_totals_change_with_selection_and_results(cx: &mut TestAppContext) {
         audit.converting = false;
         assert_eq!(audit.target_bytes(), 101_000);
 
-        audit.record_result(0, Format::WebP, 50_000, PathBuf::from("/tmp/out.webp"));
+        audit.fixture_result(0, Format::WebP, 50_000, PathBuf::from("/tmp/out.webp"));
         assert_eq!(
             audit.conversion_action_label(),
             "Convert 2 selected to WEBP"
         );
-        audit.record_result(2, Format::WebP, 500, PathBuf::from("/tmp/out.webp"));
+        audit.fixture_result(2, Format::WebP, 500, PathBuf::from("/tmp/out.webp"));
         audit.conversion_destination = Some((audit.output.clone(), PathBuf::from("/tmp")));
         assert_eq!(audit.converted_totals(), (101_000, 50_500));
         assert_eq!(audit.conversion_action_label(), replace_label());
-        audit.record_result(0, Format::WebP, 40_000, PathBuf::from("/tmp/out.webp"));
+        audit.fixture_result(0, Format::WebP, 40_000, PathBuf::from("/tmp/out.webp"));
         assert_eq!(audit.converted_totals(), (101_000, 40_500));
         audit.clear_results();
         assert_eq!(audit.converted_totals(), (0, 0));
@@ -5746,7 +5764,7 @@ fn a_clean_run_toasts_the_same_sentence_as_the_results_bar(cx: &mut TestAppConte
     let summary = audit.read_with(cx, |audit, _| {
         assert!(audit.failures.is_empty(), "{:?}", audit.failures);
         assert_eq!(audit.results.len(), 3);
-        audit.conversion_summary()
+        audit.conversion_summary(audit.format)
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(notification_count(cx), 1);
@@ -5854,7 +5872,10 @@ fn a_transparent_png_converts_to_jpeg_with_a_warning_not_a_failure(cx: &mut Test
             audit.output_warning_note().as_deref(),
             Some("1 image had transparency flattened onto white")
         );
-        (audit.conversion_summary(), audit.warning_summary.clone())
+        (
+            audit.conversion_summary(audit.format),
+            audit.warning_summary.clone(),
+        )
     });
 
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -6149,8 +6170,8 @@ fn stopping_a_conversion_keeps_every_file_it_already_wrote(cx: &mut TestAppConte
             audit.results.len() < total,
             "the stop left the rest of the queue unconverted"
         );
-        assert_eq!(audit.result_paths.len(), audit.results.len());
-        for written in audit.result_paths.values() {
+        for result in audit.results.values() {
+            let written = &result.written;
             assert!(
                 written.exists(),
                 "{} was written and stays written",
@@ -6203,7 +6224,7 @@ fn a_revoked_destination_keeps_prior_results_and_hands_back_controls(cx: &mut Te
         );
         assert!(!audit.converting, "the refusal hands back the controls");
         assert!(audit.convert_cancel.is_none());
-        assert!(audit.active_target_count.is_none());
+        assert!(audit.active_pass.is_none());
         assert!(audit.failures.is_empty(), "{:?}", audit.failures);
         assert_eq!(
             audit.conversion_destination, kept.0,
@@ -6515,9 +6536,10 @@ fn window_and_headless_runs_write_identical_bytes(cx: &mut TestAppContext) {
         assert!(audit.failures.is_empty(), "{:?}", audit.failures);
         assert_eq!(audit.results.len(), 3);
         let gui: Vec<(PathBuf, Vec<u8>)> = audit
-            .result_paths
+            .results
             .iter()
-            .map(|(index, written)| {
+            .map(|(index, result)| {
+                let written = &result.written;
                 let source = audit.entries[*index].path.clone();
                 (
                     source,
@@ -7902,7 +7924,7 @@ fn a_running_conversion_cannot_have_its_stop_closed_away(cx: &mut TestAppContext
     audit.update(cx, |audit, cx| {
         audit.rail = Rail::Convert;
         audit.converting = true;
-        audit.active_target_count = Some(2);
+        audit.active_pass = None;
         cx.notify();
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -8336,7 +8358,7 @@ fn the_new_header_and_bar_facts_agree(cx: &mut TestAppContext) {
         // A finished run outranks the estimate of it: the bar printed an "≈"
         // projection beside bytes that were already on disk.
         audit.estimate = Some((160, 2, 0));
-        audit.record_result(0, Format::WebP, 400, PathBuf::from("/tmp/a.webp"));
+        audit.fixture_result(0, Format::WebP, 400, PathBuf::from("/tmp/a.webp"));
         assert_eq!(
             audit.savings_note(),
             Some("· 400 B written, 60% saved".to_string())
@@ -8678,7 +8700,7 @@ fn a_finished_run_offers_publish_from_the_results_block(cx: &mut TestAppContext)
     let (audit, cx) = finding_audit(cx);
     audit.update(cx, |audit, cx| {
         audit.open_rail(Rail::Convert, cx);
-        audit.record_result(0, Format::WebP, 500, PathBuf::from("/tmp/out.webp"));
+        audit.fixture_result(0, Format::WebP, 500, PathBuf::from("/tmp/out.webp"));
         cx.notify();
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -9071,7 +9093,7 @@ fn a_pulled_file_joins_the_list_without_a_rescan(cx: &mut TestAppContext) {
         let root = audit.root.clone();
         let count = audit.entries.len();
         let dataset = audit.dataset_generation;
-        audit.results.insert(0, 123);
+        audit.fixture_result(0, Format::WebP, 123, root.join("out.webp"));
         // A replaced file keeps its row and loses what described the old bytes.
         let mut replaced = audit.entries[0].clone();
         replaced.bytes += 1;
@@ -9100,8 +9122,8 @@ fn publishing_originals_links_equal_files_and_never_overwrites_different_ones(
             ("photo.jpg", 100_000),
             ("screenshot.png", 7),
         ]));
-        audit.record_result(0, Format::WebP, 500, PathBuf::from("/tmp/photo.webp"));
-        audit.record_result(1, Format::WebP, 500, PathBuf::from("/tmp/screenshot.webp"));
+        audit.fixture_result(0, Format::WebP, 500, PathBuf::from("/tmp/photo.webp"));
+        audit.fixture_result(1, Format::WebP, 500, PathBuf::from("/tmp/screenshot.webp"));
         audit.publish_results(cx);
         // Nothing to upload, so no transfer starts: the equal file is linked
         // under its own name, and the different one is left alone.
@@ -9147,7 +9169,7 @@ fn a_delivery_answer_holds_only_for_the_file_size_and_edge_it_measured(cx: &mut 
         );
         assert_eq!(summary.formats, "AVIF");
         assert_eq!(summary.converted, None);
-        audit.record_result(0, Format::WebP, 30_000, PathBuf::from("/tmp/photo.webp"));
+        audit.fixture_result(0, Format::WebP, 30_000, PathBuf::from("/tmp/photo.webp"));
         assert_eq!(
             audit.sirv_delivery_summary().unwrap().converted,
             Some(30_000)
@@ -10578,10 +10600,10 @@ fn a_job_with_delivery_targets_converts_once_per_target(cx: &mut TestAppContext)
         // restore and the saved bytes.
         assert_eq!(audit.results.len(), 2);
         assert!(
-            audit
-                .result_paths
-                .values()
-                .all(|path| path.parent().is_some_and(|dir| dir.ends_with("web"))),
+            audit.results.values().all(|result| result
+                .written
+                .parent()
+                .is_some_and(|dir| dir.ends_with("web"))),
             "the results view describes the first pass"
         );
     });
@@ -10644,6 +10666,17 @@ fn a_mapped_file_is_delivered_by_product_and_role(cx: &mut TestAppContext) {
         .join(unmapped.strip_prefix(&root).unwrap())
         .with_extension("webp");
     assert!(mirrored.exists(), "{mirrored:?}");
+
+    std::fs::remove_file(out.join("LID-2_main.webp")).unwrap();
+    audit.update(cx, |audit, cx| audit.update_changed(cx));
+    cx.run_until_parked();
+    let records = crate::manifest::read(&out).unwrap().outputs;
+    assert_eq!(
+        records.len(),
+        4,
+        "the current role is not written a second time"
+    );
+    assert_eq!(records[3].output, Path::new("LID-2_main.webp"));
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -10777,6 +10810,197 @@ fn one_delivery_target_runs_alone_from_its_row(cx: &mut TestAppContext) {
         );
     });
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[gpui_kit::test]
+fn larger_outputs_filter_uses_actual_sizes_and_clears_with_the_report(cx: &mut TestAppContext) {
+    let (audit, cx) = finding_audit(cx);
+    audit.update(cx, |audit, cx| {
+        let bytes = audit.entries[0].bytes;
+        audit.fixture_result(0, Format::WebP, bytes + 1, "larger.webp".into());
+        audit.fixture_result(2, Format::WebP, audit.entries[2].bytes, "equal.webp".into());
+        audit.selected.extend([0, 2]);
+        audit.set_finding(Finding::Larger, cx);
+        assert_eq!(audit.larger_outputs, 1);
+        assert_eq!(audit.targets(), vec![0]);
+        assert!(
+            audit
+                .available_findings()
+                .iter()
+                .any(|(f, _, _)| *f == Finding::Larger)
+        );
+        audit.clear_results();
+        assert_eq!(audit.larger_outputs, 0);
+        assert_eq!(audit.finding, None);
+        assert_eq!(audit.target_count(), 2);
+        audit.fixture_result(0, Format::WebP, bytes + 1, "larger.webp".into());
+        audit.fixture_result(0, Format::WebP, bytes - 1, "smaller.webp".into());
+        assert_eq!(audit.larger_outputs, 0);
+    });
+}
+
+#[gpui_kit::test]
+fn update_changed_repairs_only_missing_or_changed_selected_outputs(cx: &mut TestAppContext) {
+    let (audit, cx) = convertible_audit(4, cx);
+    audit.update(cx, |audit, cx| audit.start_conversion(cx));
+    cx.run_until_parked();
+    let root = audit.read_with(cx, |audit, _| audit.root.clone());
+    let out = root.join(crate::scan::OUTPUT_DIR);
+    let records = || crate::manifest::read(&out).unwrap().outputs;
+    assert_eq!(records().len(), 4);
+
+    audit.update(cx, |audit, cx| audit.update_changed(cx));
+    cx.run_until_parked();
+    assert_eq!(records().len(), 4);
+    audit.read_with(cx, |audit, _| {
+        assert_eq!(audit.results.len(), 4, "nothing owed keeps the last report");
+        assert!(!audit.converting);
+    });
+
+    std::fs::remove_file(out.join("shot-1.webp")).unwrap();
+    std::fs::remove_file(out.join("shot-3.webp")).unwrap();
+    crate::convert::tests::photo(16, 16)
+        .save(root.join("shot-2.png"))
+        .unwrap();
+    audit.update(cx, |audit, cx| {
+        audit.selected.remove(&3);
+        audit.selection_changed(cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let button = cx
+        .debug_bounds("update-changed")
+        .expect("the result offers an update");
+    cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(records().len(), 6);
+    assert!(out.join("shot-1.webp").is_file());
+    assert!(!out.join("shot-3.webp").exists());
+    audit.read_with(cx, |audit, _| {
+        let bytes = |index| {
+            std::fs::metadata(root.join(format!("shot-{index}.png")))
+                .unwrap()
+                .len()
+        };
+        assert_eq!(audit.converted_totals().0, bytes(1) + bytes(2));
+        assert_eq!(
+            audit.results.keys().copied().collect::<HashSet<_>>(),
+            HashSet::from([1, 2])
+        );
+        assert!(audit.failures.is_empty());
+    });
+    audit.update(cx, |audit, cx| {
+        audit.quality = Quality::lossy(50.);
+        audit.update_changed(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        records().len(),
+        9,
+        "a changed recipe rebuilds all three selected files"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[gpui_kit::test]
+fn stopping_an_update_during_checks_keeps_the_last_report_and_files(cx: &mut TestAppContext) {
+    let (audit, cx) = convertible_audit(2, cx);
+    audit.update(cx, |audit, cx| audit.start_conversion(cx));
+    cx.run_until_parked();
+    let root = audit.update(cx, |audit, cx| {
+        audit.quality = Quality::lossy(50.);
+        audit.update_changed(cx);
+        assert!(audit.converting);
+        assert_eq!(audit.status_right(), "Checking outputs…");
+        let token = audit.convert_cancel.clone().unwrap();
+        audit.start_conversion(cx);
+        assert!(Arc::ptr_eq(&token, audit.convert_cancel.as_ref().unwrap()));
+        audit.cancel_conversion(cx);
+        audit.root.clone()
+    });
+    cx.run_until_parked();
+    audit.read_with(cx, |audit, _| {
+        assert!(!audit.converting);
+        assert!(audit.convert_cancel.is_none());
+        assert_eq!(audit.results.len(), 2);
+    });
+    let out = root.join(crate::scan::OUTPUT_DIR);
+    assert_eq!(crate::manifest::read(&out).unwrap().outputs.len(), 2);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[gpui_kit::test]
+fn update_changed_protects_external_edits_unrecorded_files_and_originals(cx: &mut TestAppContext) {
+    let (audit, cx) = convertible_audit(1, cx);
+    let root = audit.read_with(cx, |audit, _| audit.root.clone());
+    let out = root.join(crate::scan::OUTPUT_DIR);
+    let written = out.join("shot-0.webp");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(&written, b"unrecorded").unwrap();
+    std::fs::File::open(&written)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    audit.update(cx, |audit, cx| audit.update_changed(cx));
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(&written).unwrap(), b"unrecorded");
+    audit.read_with(cx, |audit, _| assert!(audit.failures.contains_key(&0)));
+    std::fs::remove_file(&written).unwrap();
+    audit.update(cx, |audit, cx| audit.update_changed(cx));
+    cx.run_until_parked();
+    assert!(written.is_file());
+    std::fs::write(&written, b"edited").unwrap();
+    audit.update(cx, |audit, cx| audit.update_changed(cx));
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(&written).unwrap(), b"edited");
+    audit.update(cx, |audit, cx| {
+        assert!(audit.failures.contains_key(&0));
+        audit.output = Output::Replace;
+        audit.update_changed(cx);
+        assert!(!audit.converting);
+    });
+    assert!(!root.join(crate::scan::BACKUP_DIR).exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[gpui_kit::test]
+fn delivery_updates_use_the_presets_pinned_speed_for_comparison_and_writing(
+    cx: &mut TestAppContext,
+) {
+    let (audit, cx) = convertible_audit(1, cx);
+    audit.update(cx, |audit, cx| {
+        let mut recipe = crate::recipe::Recipe::builtins()[1].clone();
+        recipe.id = "fast".into();
+        recipe.avif_speed = Some(9);
+        audit.recipes.push(recipe);
+        audit.work_job.targets = vec![crate::job::JobTarget {
+            id: "web".into(),
+            name: "Web".into(),
+            recipe: Some("fast".into()),
+            recipe_snapshot: None,
+            out: PathBuf::from("web"),
+        }];
+        audit.regenerate_delivery_target("web", cx);
+    });
+    cx.run_until_parked();
+    let root = audit.read_with(cx, |audit, _| audit.root.clone());
+    let out = root.join(crate::scan::OUTPUT_DIR).join("web");
+    let records = || crate::manifest::read(&out).unwrap().outputs;
+    assert_eq!(records()[0].avif_speed, Some(9));
+    audit.update(cx, |audit, cx| audit.regenerate_delivery_target("web", cx));
+    cx.run_until_parked();
+    assert_eq!(records().len(), 1);
+    audit.update(cx, |audit, cx| {
+        audit
+            .recipes
+            .iter_mut()
+            .find(|r| r.id == "fast")
+            .unwrap()
+            .avif_speed = Some(8);
+        audit.regenerate_delivery_target("web", cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(records()[1].avif_speed, Some(8));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Regenerating asks the folder, not the screen: a target that already

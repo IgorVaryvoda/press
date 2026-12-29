@@ -21,6 +21,7 @@
 //! decoding any of them, so a torn line — UTF-8 or JSON — can only ever swallow
 //! itself.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -196,6 +197,21 @@ impl Manifest {
         })
     }
 
+    /// Batch lookups would otherwise walk the whole history once per file.
+    /// Insert in append order so the last surviving line wins, just as in latest.
+    /// Writers still reload the folder at installation time.
+    pub fn index<'a>(&'a self, root: &'a Path, out_dir: &'a Path) -> OutputIndex<'a> {
+        let mut records = HashMap::new();
+        for record in &self.outputs {
+            records.insert((path_key(&record.source), path_key(&record.output)), record);
+        }
+        OutputIndex {
+            root,
+            out_dir,
+            records,
+        }
+    }
+
     /// The newest record naming this source-and-output pair, when some run
     /// described it. Read-only: the skip decision asks, the write paths own.
     pub fn latest(&self, source: &Path, output: &Path) -> Option<&Record> {
@@ -204,6 +220,22 @@ impl Manifest {
             .iter()
             .rev()
             .find(|record| path_key(&record.source) == source && path_key(&record.output) == output)
+    }
+}
+
+pub struct OutputIndex<'a> {
+    root: &'a Path,
+    out_dir: &'a Path,
+    records: HashMap<(String, String), &'a Record>,
+}
+
+impl<'a> OutputIndex<'a> {
+    pub fn get(&self, source: &Path, output: &Path) -> Option<&'a Record> {
+        let source = source.strip_prefix(self.root).ok()?;
+        let output = output.strip_prefix(self.out_dir).ok()?;
+        self.records
+            .get(&(path_key(source), path_key(output)))
+            .copied()
     }
 }
 
@@ -980,6 +1012,39 @@ mod tests {
         assert_eq!(loaded.outputs.len(), 2);
         assert!(loaded.rejected.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_lookup_matches_latest_for_each_pair_and_stays_under_both_roots() {
+        let manifest = Manifest {
+            outputs: vec![
+                record("A.png", "web/a.webp", None, 8),
+                record("a.png", "WEB/a.webp", None, 3),
+                record("b.png", "web/a.webp", None, 4),
+                record("a.png", "small/a.webp", None, 5),
+            ],
+            ..Default::default()
+        };
+        let root = Path::new("input");
+        let out = Path::new("output");
+        let index = manifest.index(root, out);
+        for record in &manifest.outputs {
+            let actual = index
+                .get(&root.join(&record.source), &out.join(&record.output))
+                .unwrap();
+            let expected = manifest.latest(&record.source, &record.output).unwrap();
+            assert!(std::ptr::eq(actual, expected));
+        }
+        assert!(
+            index
+                .get(Path::new("a.png"), &out.join("web/a.webp"))
+                .is_none()
+        );
+        assert!(
+            index
+                .get(&root.join("a.png"), Path::new("web/a.webp"))
+                .is_none()
+        );
     }
 
     #[test]

@@ -12,54 +12,37 @@ struct Planned {
     backup: Option<convert::Backup>,
 }
 
-/// One row per output: a source with no chosen name once, a source a job
-/// names under several roles once per name.
-fn with_names(
-    sources: Vec<(usize, PathBuf)>,
-    names: &HashMap<PathBuf, Vec<String>>,
-) -> (Vec<(usize, PathBuf)>, Vec<Option<String>>) {
-    let mut rows = Vec::with_capacity(sources.len());
-    let mut chosen = Vec::with_capacity(sources.len());
-    for (index, source) in sources {
-        match names.get(&source) {
-            Some(stems) => {
-                for stem in stems {
-                    rows.push((index, source.clone()));
-                    chosen.push(Some(stem.clone()));
-                }
-            }
-            None => {
-                rows.push((index, source));
-                chosen.push(None);
-            }
-        }
-    }
-    (rows, chosen)
-}
-
 /// This is filesystem work, even though it does not encode: loading the run
 /// record and proving name ownership can stat every recorded output. Call it
 /// on the background executor, never from a click handler.
 fn plan_sources(
     root: &Path,
-    out_dir: &Path,
-    backups: Option<&Path>,
-    sources: Vec<(usize, PathBuf)>,
+    destination: &convert::Destination,
+    sources: &[(usize, PathBuf)],
     audited: &[PathBuf],
     format: Format,
     names: &HashMap<PathBuf, Vec<String>>,
 ) -> Vec<Planned> {
-    let (sources, names) = with_names(sources, names);
-    let paths: Vec<PathBuf> = sources.iter().map(|(_, path)| path.clone()).collect();
-    let recorded = manifest::load(out_dir);
-    let destination = convert::Destination {
-        out_dir,
-        backups,
-        manifest: &recorded,
-    };
-    let planned = convert::plan_outputs_named(root, &paths, audited, &destination, format, &names);
-    sources
+    // One row per output. Keep a source's role names together so that a
+    // missing copy can be repaired without rewriting the other roles.
+    let mut indices = Vec::with_capacity(sources.len());
+    let mut paths = Vec::with_capacity(sources.len());
+    let mut chosen = Vec::with_capacity(sources.len());
+    for (index, source) in sources {
+        let mut push = |stem| {
+            indices.push(*index);
+            paths.push(source.clone());
+            chosen.push(stem);
+        };
+        match names.get(source) {
+            Some(stems) => stems.iter().for_each(|stem| push(Some(stem.clone()))),
+            None => push(None),
+        }
+    }
+    let planned = convert::plan_outputs_named(root, &paths, audited, destination, format, &chosen);
+    indices
         .into_iter()
+        .zip(paths)
         .zip(planned)
         .map(|((index, source), written)| Planned {
             backup: destination.backup(root, &source),
@@ -82,54 +65,48 @@ fn conversion_landing_applies(
         && current_cancel.is_some_and(|current| Arc::ptr_eq(current, cancel))
 }
 
-/// The rows a target has no current output for.
-///
-/// Current means the folder's own record for this source under this target's
-/// namespace: the recorded output is the file on disk, it was written with this
-/// target's settings, and the source still hashes to what the record says. A
-/// record from before fingerprints, or one whose source has been edited, reads
-/// as outdated and is converted again — re-encoding a file is cheap beside
-/// delivering a stale one.
-///
-/// This hashes sources and outputs, so it belongs on the background executor.
-fn outdated_rows(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunMode {
+    All,
+    Update,
+}
+
+/// Resolve collisions across the full selection before skipping any outputs.
+/// A planning failure must reach the normal per-file report. Dropping it here
+/// would turn a refused write into “up to date”.
+fn pending_outputs(
+    planned: Vec<Planned>,
     root: &Path,
-    out_dir: &Path,
-    fingerprint: &str,
-    sources: &[(usize, PathBuf)],
-    format: Format,
-    names: &HashMap<PathBuf, Vec<String>>,
-) -> Vec<usize> {
-    let recorded = manifest::load(out_dir);
-    let (sources, names) = with_names(sources.to_vec(), names);
-    let paths: Vec<PathBuf> = sources.iter().map(|(_, path)| path.clone()).collect();
-    let destination = convert::Destination {
-        out_dir,
-        backups: None,
-        manifest: &recorded,
-    };
-    let planned = convert::plan_outputs_named(root, &paths, &paths, &destination, format, &names);
-    let mut outdated: Vec<usize> = sources
-        .iter()
-        .zip(planned)
-        .filter_map(|((index, source), written)| {
-            let written = written.ok()?;
-            let relative_source = source.strip_prefix(root).ok()?;
-            let relative_output = written.strip_prefix(out_dir).ok()?;
-            let current = recorded
-                .latest(relative_source, relative_output)
-                .is_some_and(|record| {
-                    record.installed(&written)
-                        && record.recipe.as_deref() == Some(fingerprint)
-                        && record.source_matches(source) == Some(true)
-                });
-            (!current).then_some(*index)
+    destination: &convert::Destination,
+    stamp: &manifest::Stamp,
+    cancel: &AtomicBool,
+) -> Vec<Planned> {
+    let index = destination.manifest.index(root, destination.out_dir);
+    planned
+        .into_iter()
+        .take_while(|_| !cancel.load(Ordering::Acquire))
+        .filter(|plan| {
+            let Ok(written) = &plan.written else {
+                return true;
+            };
+            !index.get(&plan.source, written).is_some_and(|record| {
+                record.recipe.as_deref() == Some(stamp.recipe())
+                    && record.output_hash.is_some()
+                    && record.installed(written)
+                    && record.source_matches(&plan.source) == Some(true)
+            })
         })
-        .collect();
-    // A row with two names is converted whole: one outdated name is enough.
-    outdated.sort_unstable();
-    outdated.dedup();
-    outdated
+        .collect()
+}
+
+/// Progress counts planned outputs. One source can have several role names,
+/// and a later delivery has its own settings and starts its own count.
+#[derive(Clone, Copy)]
+pub(super) struct PassProgress {
+    pub(super) done: usize,
+    pub(super) total: usize,
+    pub(super) format: Format,
+    pub(super) quality: Quality,
 }
 
 /// One pass of a run: a folder to write into and the settings to write with.
@@ -137,14 +114,14 @@ fn outdated_rows(
 /// A folder with no delivery targets makes exactly one of these, which is the
 /// run Press has always done. A product-set job with targets makes one per
 /// target, and they run one after another inside the same conversion.
-#[derive(Clone)]
-pub(super) struct Delivery {
-    pub(super) id: String,
+struct Delivery {
+    id: String,
     /// The namespace under the run's output root. Empty is the root itself.
-    pub(super) out: PathBuf,
-    pub(super) format: Format,
-    pub(super) quality: Quality,
-    pub(super) max_edge: MaxEdge,
+    out: PathBuf,
+    format: Format,
+    quality: Quality,
+    max_edge: MaxEdge,
+    stamp: manifest::Stamp,
 }
 
 /// What one delivery wrote, for the row that configured it.
@@ -162,6 +139,7 @@ impl Audit {
     /// nobody saved any more stops the run by name rather than silently
     /// delivering the folder's current settings.
     fn delivery_runs(&self) -> Result<Vec<Delivery>, String> {
+        let speed = crate::avif::configured_speed();
         if self.work_job.targets.is_empty() {
             return Ok(vec![Delivery {
                 id: String::new(),
@@ -169,6 +147,7 @@ impl Audit {
                 format: self.format,
                 quality: self.quality,
                 max_edge: self.max_edge,
+                stamp: manifest::Stamp::with_speed(self.format, self.quality, self.max_edge, speed),
             }]);
         }
         if self.output == Output::Replace {
@@ -187,156 +166,50 @@ impl Audit {
         crate::job::prepare_targets(&self.work_job.targets, &library)?
             .into_iter()
             .map(|target| {
-                let (format, quality, max_edge) = match &target.recipe {
-                    Some(recipe) => {
-                        let (format, quality, max_edge, _) = recipe.effective();
-                        (format, quality, max_edge)
-                    }
-                    None => (self.format, self.quality, self.max_edge),
-                };
+                let (format, quality, max_edge, pinned) = target.recipe.as_ref().map_or(
+                    (self.format, self.quality, self.max_edge, None),
+                    crate::recipe::Recipe::effective,
+                );
                 Ok(Delivery {
                     id: target.id,
                     out: target.out,
                     format,
                     quality,
                     max_edge,
+                    stamp: manifest::Stamp::with_speed(format, quality, max_edge, pinned.or(speed)),
                 })
             })
             .collect()
     }
 
-    /// Convert the ticked rows, once per delivery target the job names.
     pub(super) fn start_conversion(&mut self, cx: &mut Context<Self>) {
-        let deliveries = match self.delivery_runs() {
-            Ok(deliveries) => deliveries,
-            Err(message) => {
-                self.notify_error("conversion", "Couldn’t start the delivery", message, cx);
-                return;
-            }
-        };
-        self.start_conversion_with(deliveries, None, cx);
+        self.start_conversion_with(None, RunMode::All, cx);
     }
 
-    /// Convert the ticked rows for one target, from its row in the rail.
-    ///
-    /// The row is the only place that knows which target a person meant, and a
-    /// target that failed or arrived late should not need the whole job run
-    /// again to catch up.
+    pub(super) fn update_changed(&mut self, cx: &mut Context<Self>) {
+        if self.output != Output::Replace && self.work_job.targets.is_empty() {
+            self.start_conversion_with(None, RunMode::Update, cx);
+        }
+    }
+
     pub(super) fn run_delivery_target(&mut self, id: &str, cx: &mut Context<Self>) {
-        let deliveries = match self.delivery_runs() {
-            Ok(deliveries) => deliveries,
-            Err(message) => {
-                self.notify_error("conversion", "Couldn’t start the delivery", message, cx);
-                return;
-            }
-        };
-        let Some(delivery) = deliveries
-            .into_iter()
-            .find(|delivery| delivery.id == id)
-            .filter(|_| !id.is_empty())
-        else {
-            return;
-        };
-        self.start_conversion_with(vec![delivery], None, cx);
+        self.start_conversion_with(Some(id), RunMode::All, cx);
     }
 
-    /// `rows` is the selection this run converts. `None` is the ticked rows, and
-    /// a regenerate passes the narrower set it worked out from the folder.
-    /// Convert only what one target is missing or has outdated.
-    ///
-    /// The folder is asked, not the screen: a row that was delivered by an
-    /// earlier run, at these settings, from these bytes, is left alone. A target
-    /// that owes nothing says so instead of re-encoding the folder.
     pub(super) fn regenerate_delivery_target(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.converting {
-            return;
-        }
-        let deliveries = match self.delivery_runs() {
-            Ok(deliveries) => deliveries,
-            Err(message) => {
-                self.notify_error("conversion", "Couldn’t start the delivery", message, cx);
-                return;
-            }
-        };
-        let Some(delivery) = deliveries
-            .into_iter()
-            .find(|delivery| delivery.id == id)
-            .filter(|_| !id.is_empty())
-        else {
-            return;
-        };
-        let rows = self.targets();
-        if rows.is_empty() {
-            return;
-        }
-        let sources: Vec<(usize, PathBuf)> = rows
-            .into_iter()
-            .filter_map(|index| Some((index, self.entries.get(index)?.path.clone())))
-            .collect();
-        let root = self.root.clone();
-        let output = self.output.clone();
-        let dataset = self.dataset_generation;
-        let names = crate::job::output_names(&self.work_job);
-        // The row's own wording, so a toast names what the person clicked.
-        let name = self
-            .work_job
-            .targets
-            .iter()
-            .find(|target| target.id == id)
-            .map_or_else(|| id.to_string(), |target| target.name.clone());
-        cx.spawn(async move |this, cx| {
-            let out = delivery.out.clone();
-            let format = delivery.format;
-            let fingerprint = crate::recipe::fingerprint_settings(
-                delivery.format,
-                delivery.quality,
-                delivery.max_edge,
-                Some(crate::avif::speed()),
-            );
-            let classify_root = root.clone();
-            // Hashing sources and outputs is filesystem work: never on the click.
-            let outdated = cx
-                .background_executor()
-                .spawn(async move {
-                    let context = output.context(&classify_root)?;
-                    let out_dir = context.output_root().join(&out);
-                    Ok::<Vec<usize>, String>(outdated_rows(
-                        &classify_root,
-                        &out_dir,
-                        &fingerprint,
-                        &sources,
-                        format,
-                        &names,
-                    ))
-                })
-                .await;
-            let _ = this.update(cx, |audit, cx| {
-                if audit.dataset_generation != dataset {
-                    return;
-                }
-                match outdated {
-                    Ok(rows) if rows.is_empty() => {
-                        audit.notify_success(
-                            "conversion",
-                            "Nothing to regenerate",
-                            format!("{name} already delivers every selected image."),
-                            cx,
-                        );
-                    }
-                    Ok(rows) => audit.start_conversion_with(vec![delivery], Some(rows), cx),
-                    Err(message) => {
-                        audit.notify_error("conversion", "Couldn’t read the target", message, cx)
-                    }
-                }
-            });
-        })
-        .detach();
+        self.start_conversion_with(Some(id), RunMode::Update, cx);
+    }
+
+    fn finish_conversion(&mut self) {
+        self.converting = false;
+        self.active_pass = None;
+        self.convert_cancel = None;
     }
 
     fn start_conversion_with(
         &mut self,
-        deliveries: Vec<Delivery>,
-        rows: Option<Vec<usize>>,
+        target: Option<&str>,
+        mode: RunMode,
         cx: &mut Context<Self>,
     ) {
         if self.files_in_motion()
@@ -346,17 +219,31 @@ impl Audit {
         {
             return;
         }
-        let targets = rows.unwrap_or_else(|| self.targets());
+        let mut deliveries = match self.delivery_runs() {
+            Ok(deliveries) => deliveries,
+            Err(message) => {
+                self.notify_error("conversion", "Couldn’t start the delivery", message, cx);
+                return;
+            }
+        };
+        if let Some(id) = target {
+            deliveries.retain(|delivery| !id.is_empty() && delivery.id == id);
+            if deliveries.is_empty() {
+                return;
+            }
+        }
+        let targets = self.targets();
         if targets.is_empty() {
             return;
         }
         // Image-menu conversion also needs the live controls and Stop in view.
         self.open_rail(Rail::Convert, cx);
         self.clear_error("conversion", cx);
-        let target_count = targets.len();
+        let mut target_count = targets.len();
+        let mut unchanged = 0;
         let dataset_generation = self.dataset_generation;
         self.converting = true;
-        self.active_target_count = Some(target_count);
+        self.active_pass = None;
         let cancel = Arc::new(AtomicBool::new(false));
         self.convert_cancel = Some(cancel.clone());
         // The run wants every byte the samples are sitting on: it holds a decoded
@@ -381,14 +268,12 @@ impl Audit {
             .iter()
             .map(|entry| entry.path.clone())
             .collect();
-        // A whole-job run starts every row's tally again; a single target's
-        // re-run only starts its own, so the other rows keep what they wrote.
-        if deliveries.len() > 1 {
-            self.delivery_progress.clear();
-        } else if let Some(delivery) = deliveries.first() {
-            self.delivery_progress.remove(&delivery.id);
-        }
-
+        // Passes share the immutable request. Cloning every path for every
+        // target would put the cost of the folder back on the UI thread.
+        let sources = Arc::new(sources);
+        let audited = Arc::new(audited);
+        let whole_job = deliveries.len() > 1;
+        let primary_format = deliveries[0].format;
         let plan_root = root.clone();
         // Replace converts each original where it stands: a product name
         // would move the file, not just re-encode it.
@@ -419,13 +304,11 @@ impl Audit {
                         ) {
                             return;
                         }
-                        audit.converting = false;
-                        audit.active_target_count = None;
-                        audit.convert_cancel = None;
+                        audit.finish_conversion();
                         audit.notify_error(
                             "conversion",
                             "Couldn’t use the output folder",
-                            format!("{}: {message}", audit.output.label()),
+                            format!("{}: {message}", output.label()),
                             cx,
                         );
                     });
@@ -442,9 +325,21 @@ impl Audit {
                     ) {
                         return false;
                     }
-                    // A stop during proof lands here with nothing planned: the
-                    // queue below stays empty and the tail reports it stopped.
-                    audit.clear_results();
+                    // An ordinary run reports a stop even before the first
+                    // write. An update still checking for work preserves the
+                    // previous report, including its delivery tallies.
+                    if mode == RunMode::All {
+                        audit.clear_results();
+                        if whole_job {
+                            audit.delivery_progress.clear();
+                        } else {
+                            audit.delivery_progress.remove(&deliveries[0].id);
+                        }
+                    } else if cancel.load(Ordering::Acquire) {
+                        audit.finish_conversion();
+                        cx.notify();
+                        return false;
+                    }
                     cx.notify();
                     true
                 })
@@ -461,7 +356,7 @@ impl Audit {
             for (position, delivery) in deliveries.into_iter().enumerate() {
                 // A stop between passes is a stop: the pass in flight is seen
                 // through, and the next target never starts.
-                if cancel.load(Ordering::Acquire) {
+                if mode == RunMode::All && cancel.load(Ordering::Acquire) {
                     break;
                 }
                 let primary = position == 0;
@@ -469,7 +364,8 @@ impl Audit {
                 let format = delivery.format;
                 let quality = delivery.quality;
                 let max_edge = delivery.max_edge;
-                let stamp = manifest::Stamp::new(format, quality, max_edge);
+                let stamp = delivery.stamp;
+                let plan_stamp = stamp.clone();
                 let plan_root = plan_root.clone();
                 let sources = sources.clone();
                 let audited = audited.clone();
@@ -481,34 +377,83 @@ impl Audit {
                 let plan_out_dir = out_dir.clone();
                 let backups = replace.then(|| manifest::backup_root(&out_dir));
                 let planning_cancel = cancel.clone();
-                let sources = cx
+                let (sources, pending_rows, skipped) = cx
                     .background_executor()
                     .spawn(async move {
                         if planning_cancel.load(Ordering::Acquire) {
-                            return Vec::new();
+                            return (Vec::new(), 0, 0);
                         }
-                        plan_sources(
+                        let recorded = manifest::load(&plan_out_dir);
+                        let destination = convert::Destination {
+                            out_dir: &plan_out_dir,
+                            backups: backups.as_deref(),
+                            manifest: &recorded,
+                        };
+                        let planned = plan_sources(
                             &plan_root,
-                            &plan_out_dir,
-                            backups.as_deref(),
-                            sources,
+                            &destination,
+                            &sources,
                             &audited,
                             format,
                             &names,
-                        )
+                        );
+                        if mode == RunMode::All {
+                            return (planned, sources.len(), 0);
+                        }
+                        let total = planned.len();
+                        let pending = pending_outputs(
+                            planned,
+                            &plan_root,
+                            &destination,
+                            &plan_stamp,
+                            &planning_cancel,
+                        );
+                        let rows = pending.chunk_by(|a, b| a.index == b.index).count();
+                        let skipped = total - pending.len();
+                        (pending, rows, skipped)
                     })
                     .await;
                 // A replaced dataset or run must not start writing after a slow plan
                 // lands. A stopped current run falls through to normal stop reporting;
                 // its queue will not start even one encode.
                 let current = this
-                    .read_with(cx, |audit, _| {
-                        conversion_landing_applies(
+                    .update(cx, |audit, cx| {
+                        if !conversion_landing_applies(
                             audit.dataset_generation,
                             audit.convert_cancel.as_ref(),
                             dataset_generation,
                             &cancel,
-                        )
+                        ) {
+                            return false;
+                        }
+                        if mode == RunMode::Update {
+                            // Keep the previous report until there is work to do.
+                            if cancel.load(Ordering::Acquire) || sources.is_empty() {
+                                audit.finish_conversion();
+                                if !cancel.load(Ordering::Acquire) {
+                                    audit.notify_success(
+                                        "conversion",
+                                        "Up to date",
+                                        "All selected outputs match the sources and settings.",
+                                        cx,
+                                    );
+                                }
+                                cx.notify();
+                                return false;
+                            }
+                            target_count = pending_rows;
+                            unchanged = skipped;
+                            audit.clear_results();
+                            audit.delivery_progress.remove(&delivery.id);
+                        }
+                        audit.active_pass = Some(PassProgress {
+                            done: 0,
+                            total: sources.len(),
+                            format,
+                            quality,
+                        });
+                        cx.notify();
+                        true
                     })
                     .unwrap_or(false);
                 if !current {
@@ -522,7 +467,7 @@ impl Audit {
                 let workers = convert::workers(format);
                 type Landed = (usize, Result<convert::Converted, convert::Failure>);
                 let mut inflight: Vec<gpui_kit::Task<Landed>> = Vec::new();
-                let mut queued = sources.iter();
+                let mut queued = sources.into_iter();
                 let mut completed = Vec::with_capacity(workers);
 
                 loop {
@@ -535,10 +480,12 @@ impl Audit {
                         let Some(planned) = queued.next() else {
                             break;
                         };
-                        let index = planned.index;
-                        let source = planned.source.clone();
-                        let written = planned.written.clone();
-                        let backup = planned.backup.clone();
+                        let Planned {
+                            index,
+                            source,
+                            written,
+                            backup,
+                        } = planned;
                         let out_dir = out_dir.clone();
                         let root = root.clone();
                         let stamp = stamp.clone();
@@ -546,12 +493,15 @@ impl Audit {
                             // The record and the backup move belong to the write, one
                             // file at a time: a run killed here has a record for every
                             // original it moved and moved none it has no record for.
-                            let recording = convert::Recording::for_source(
+                            let mut recording = convert::Recording::for_source(
                                 &root,
                                 &out_dir,
                                 &stamp,
                                 backup.as_ref(),
                             );
+                            if mode == RunMode::Update {
+                                recording.ownership = convert::Ownership::Recorded;
+                            }
                             let converted = match written {
                                 Ok(written) => convert::convert_to(
                                     &out_dir,
@@ -596,21 +546,14 @@ impl Audit {
                             ) {
                                 return;
                             }
+                            if let Some(pass) = &mut audit.active_pass {
+                                pass.done += batch.len();
+                            }
                             for (index, result) in batch {
                                 match result {
                                     Ok(converted) => {
                                         if primary {
-                                            audit.record_result(
-                                                index,
-                                                format,
-                                                converted.bytes,
-                                                converted.written,
-                                            );
-                                            if let Some(warning) = converted.warning {
-                                                audit
-                                                    .warnings
-                                                    .insert(index, warning.reason().to_string());
-                                            }
+                                            audit.record_result(index, format, converted);
                                         }
                                         audit.record_delivery(&delivery.id, true);
                                     }
@@ -672,9 +615,7 @@ impl Audit {
                         audit.conversion_destination = Some((output.clone(), out_dir.clone()));
                         audit.latest_output_root = Some(out_dir.clone());
                     }
-                    audit.converting = false;
-                    audit.active_target_count = None;
-                    audit.convert_cancel = None;
+                    audit.finish_conversion();
                     audit.after_conversion(cx);
                     // A stop clicked as the last file lands converted everything
                     // it was asked to, so it reports like any other finished run.
@@ -710,7 +651,10 @@ impl Audit {
                         // A stopped run stays silent: stopping is a request to
                         // stop, not a completion worth announcing.
                         if !stopped && !audit.results.is_empty() {
-                            let summary = audit.conversion_summary();
+                            let mut summary = audit.conversion_summary(primary_format);
+                            if unchanged > 0 {
+                                summary.push_str(&format!(" · {unchanged} already up to date"));
+                            }
                             if !audit.warnings.is_empty() {
                                 audit.notify_warning(
                                     "conversion",
@@ -792,9 +736,12 @@ mod tests {
         let audited = vec![png.clone(), jpeg.clone()];
         let planned = plan_sources(
             root,
-            &out_dir,
-            None,
-            vec![(42, png.clone()), (3, jpeg.clone())],
+            &convert::Destination {
+                out_dir: &out_dir,
+                backups: None,
+                manifest: &manifest::Manifest::default(),
+            },
+            &[(42, png.clone()), (3, jpeg.clone())],
             &audited,
             Format::WebP,
             &HashMap::new(),
@@ -819,9 +766,12 @@ mod tests {
         let untouched = root.join("shot.webp");
         let planned = plan_sources(
             root,
-            root,
-            None,
-            vec![(4, source.clone())],
+            &convert::Destination {
+                out_dir: root,
+                backups: None,
+                manifest: &manifest::Manifest::default(),
+            },
+            &[(4, source.clone())],
             &[source, untouched],
             Format::WebP,
             &HashMap::new(),
@@ -838,9 +788,12 @@ mod tests {
         std::fs::write(&source, b"untouched source").unwrap();
         let planned = plan_sources(
             root,
-            root,
-            Some(&backups),
-            vec![(9, source.clone())],
+            &convert::Destination {
+                out_dir: root,
+                backups: Some(&backups),
+                manifest: &manifest::Manifest::default(),
+            },
+            &[(9, source.clone())],
             std::slice::from_ref(&source),
             Format::WebP,
             &HashMap::new(),

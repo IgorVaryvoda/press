@@ -74,7 +74,7 @@ impl Audit {
         };
         let thumb = self.thumbs.get(&index).cloned();
         let ticked = self.selected.contains(&index);
-        let has_result = self.result_paths.contains_key(&index);
+        let has_result = self.results.contains_key(&index);
         let busy = self.media_commit_actions_disabled();
         let audit = cx.weak_entity();
         let selection_bounds = self.selection_bounds.clone();
@@ -283,10 +283,10 @@ impl Audit {
                             // on the new size, which is the one thing the run
                             // was for.
                             .child(match self.results.get(&index) {
-                                Some(bytes) => format!(
+                                Some(result) => format!(
                                     "{} → {}",
-                                    format_bytes(entry.bytes),
-                                    format_bytes(*bytes)
+                                    format_bytes(result.source_bytes),
+                                    format_bytes(result.bytes)
                                 ),
                                 None => {
                                     format!(
@@ -302,10 +302,8 @@ impl Audit {
                     // same three colours. A tile printed the two byte figures
                     // and left the reader to divide them.
                     .children(self.results.get(&index).map(|converted| {
-                        let grew = *converted > entry.bytes;
-                        let percent = entry.bytes.saturating_sub(*converted) as f32
-                            / entry.bytes.max(1) as f32
-                            * 100.;
+                        let grew = converted.grew();
+                        let percent = converted.saving_percent();
                         let unchanged = !grew && percent < 0.5;
                         div()
                             .flex_shrink_0()

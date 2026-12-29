@@ -247,10 +247,9 @@ impl Audit {
         // bar has to stand on its own with every rail closed, and while work is
         // happening the only fact worth its width is how far along it is.
         if self.converting {
-            let done = self.results.len() + self.failures.len();
-            let total = self
-                .active_target_count
-                .unwrap_or_else(|| self.target_count());
+            let Some(pass) = self.active_pass else {
+                return row.child("Checking outputs…");
+            };
             return row
                 .child(
                     div()
@@ -259,7 +258,7 @@ impl Audit {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(cx.theme().foreground)
                         .whitespace_nowrap()
-                        .child(format!("{done} of {total}")),
+                        .child(format!("{} of {}", pass.done, pass.total)),
                 )
                 .child(
                     div()
@@ -2270,6 +2269,43 @@ impl Audit {
         (self.estimate_flattened > 0).then(|| "JPEG flattens transparency onto white".to_string())
     }
 
+    fn output_actions(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .flex()
+            .gap_2()
+            .child(
+                Button::new("reveal")
+                    .outline()
+                    .small()
+                    .flex_1()
+                    .icon(IconName::FolderOpen)
+                    .label("Show output")
+                    .on_click(cx.listener(|audit, _, _, cx| audit.reveal_output(cx))),
+            )
+            .when(
+                self.output != Output::Replace && self.work_job.targets.is_empty(),
+                |row| {
+                    row.child(
+                        Button::new("update-changed")
+                            .debug_selector(|| "update-changed".into())
+                            .outline()
+                            .small()
+                            .flex_1()
+                            .label("Update changed")
+                            .tooltip("Convert only missing or outdated outputs for selected images")
+                            .disabled(
+                                self.target_count() == 0
+                                    || self.files_in_motion()
+                                    || self.scan_blocks_delivery()
+                                    || self.local_ai_busy()
+                                    || self.studio_busy(),
+                            )
+                            .on_click(cx.listener(|audit, _, _, cx| audit.update_changed(cx))),
+                    )
+                },
+            )
+    }
+
     /// The payoff and the commit, immediately after the knobs that determine it:
     /// what the folder costs now, what it would cost converted, and the button.
     fn output_summary(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2285,20 +2321,31 @@ impl Audit {
         // Four states, one shape: a headline, its tone, a sentence of detail,
         // the share remaining, and the percent tag.
         let (state, headline, tone, detail, bar, tag) = if self.converting {
-            let done = self.results.len() + self.failures.len();
-            let total = self.active_target_count.unwrap_or(target_count);
-            (
-                Some(("CONVERTING".to_string(), cx.theme().foreground)),
-                format!("{done} of {total}"),
-                cx.theme().foreground,
-                format!(
-                    "Converting to {} {}…",
-                    self.format.display(),
-                    self.quality.label()
+            match self.active_pass {
+                Some(pass) => (
+                    Some(("CONVERTING".to_string(), cx.theme().foreground)),
+                    format!("{} of {}", pass.done, pass.total),
+                    cx.theme().foreground,
+                    format!(
+                        "Converting to {} {}…",
+                        pass.format.display(),
+                        pass.quality.label()
+                    ),
+                    Some((
+                        1. - pass.done as f32 / pass.total.max(1) as f32,
+                        cx.theme().primary,
+                    )),
+                    None,
                 ),
-                Some((1. - done as f32 / total.max(1) as f32, cx.theme().primary)),
-                None,
-            )
+                None => (
+                    None,
+                    "Checking outputs…".into(),
+                    cx.theme().foreground,
+                    self.output.label(),
+                    None,
+                    None,
+                ),
+            }
         } else if !self.results.is_empty() {
             let (before, after) = self.converted_totals();
             let growth = after > before;
@@ -2330,8 +2377,13 @@ impl Audit {
                     cx.theme().green
                 },
                 format!(
-                    "{} files · {} → {}",
+                    "{} {} · {} → {}",
                     self.results.len(),
+                    if self.results.len() == 1 {
+                        "file"
+                    } else {
+                        "files"
+                    },
                     format_bytes(before),
                     format_bytes(after)
                 ),
@@ -2410,7 +2462,7 @@ impl Audit {
             .flex()
             .flex_col()
             .gap_1()
-            .when(target_count > 0, |summary| {
+            .when(target_count > 0 || self.converting, |summary| {
                 summary
                     .children(state.map(|(label, colour)| {
                         div()
@@ -2643,31 +2695,13 @@ impl Audit {
                                 )
                             })
                     }))
-                    .child(
-                        Button::new("reveal")
-                            .outline()
-                            .small()
-                            .w_full()
-                            .icon(IconName::FolderOpen)
-                            .label("Show output")
-                            .on_click(cx.listener(|audit, _, _, cx| audit.reveal_output(cx))),
-                    )
             })
             .when(
-                (self.results.is_empty()
-                    && (!self.completed_outputs.is_empty() || self.existing_output > 0))
-                    && !self.converting,
-                |block| {
-                    block.child(
-                        Button::new("reveal")
-                            .outline()
-                            .small()
-                            .w_full()
-                            .icon(IconName::FolderOpen)
-                            .label("Show output")
-                            .on_click(cx.listener(|audit, _, _, cx| audit.reveal_output(cx))),
-                    )
-                },
+                !self.converting
+                    && (!self.results.is_empty()
+                        || !self.completed_outputs.is_empty()
+                        || self.existing_output > 0),
+                |block| block.child(self.output_actions(cx)),
             )
             // Offered whenever the folder's run record still holds an original,
             // including on a later launch: the undo is a fact on disk, not a

@@ -188,7 +188,7 @@ impl Audit {
             .compare
             .as_ref()
             .is_some_and(|comparison| comparison.written.is_some())
-            && self.result_paths.contains_key(&index)
+            && self.results.contains_key(&index)
         {
             return true;
         }
@@ -242,7 +242,11 @@ impl Audit {
     /// nothing is encoded here: both sides are read off disk, so the bytes on
     /// screen are the bytes in the folder.
     pub(super) fn open_result(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(written) = self.result_paths.get(&index).cloned() else {
+        let Some(written) = self
+            .results
+            .get(&index)
+            .map(|result| result.written.clone())
+        else {
             return;
         };
         self.open_written(index, written, None, cx);

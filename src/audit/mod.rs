@@ -514,11 +514,10 @@ pub(crate) struct Audit {
     selection_bounds: Rc<RefCell<HashMap<usize, gpui_kit::Bounds<gpui_kit::Pixels>>>>,
     selection_surface: Rc<Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
     marquee: Option<Marquee>,
-    /// Encoded size per row, filled in as conversion progresses.
-    results: HashMap<usize, u64>,
-    /// Where each of those rows was written. Kept because a run renames on a
-    /// name clash, so the path cannot be recomputed from the source afterwards.
-    result_paths: HashMap<usize, PathBuf>,
+    /// A result is one observation. A renamed output and the sizes measured
+    /// while writing it must survive selection, comparison and removal together.
+    results: HashMap<usize, convert::Converted>,
+    larger_outputs: usize,
     /// Outputs successfully written in this session, retained when settings change
     /// so the next action can say that it will replace them.
     completed_outputs: HashSet<(usize, Format)>,
@@ -549,8 +548,8 @@ pub(crate) struct Audit {
     /// both AI jobs already owned one; the app's headline verb was the only long
     /// job with no way out of it.
     convert_cancel: Option<Arc<AtomicBool>>,
-    /// The immutable denominator owned by the active conversion.
-    active_target_count: Option<usize>,
+    /// Absent while the destination and existing files are being checked.
+    active_pass: Option<convert_job::PassProgress>,
     /// The target count of a run the user stopped, so the summary can say how far
     /// it got. The files it wrote are real and stay; the ones it never started are
     /// not failures.
@@ -1442,7 +1441,7 @@ impl Audit {
         self.estimate_flattened = 0;
         self.estimate_decodes.lock().clear();
         self.converting = false;
-        self.active_target_count = None;
+        self.active_pass = None;
         self.stopped_run = None;
         // The dataset guard already dropped a stale run's results; now the run
         // itself stops, rather than writing out the rest of a folder nobody is
@@ -2250,22 +2249,19 @@ enum Finding {
     /// More bytes per pixel than a photograph needs. These are the files a conversion
     /// is actually for.
     Heavy,
-    /// Rows the last run could not convert. The only finding about the run rather
-    /// than the file, so a folder of 6,000 images with 40 failures has somewhere to
-    /// put them instead of three names on a toast nobody kept.
+    /// The result is larger than the source bytes the encoder read.
+    Larger,
     Failed,
 }
 
 impl Finding {
-    /// The one place a finding about a file is decided, so the count in the status
-    /// bar, the filter it applies, and the chip in the row can never disagree. `Failed`
-    /// is not one of those: it is keyed by row, and `refresh_visible` answers it
-    /// from the failure map instead.
+    /// File findings are available at scan time. Run findings are keyed by
+    /// entry index and resolved in refresh_visible.
     pub(super) fn holds(self, entry: &Entry) -> bool {
         match self {
             Finding::Mislabelled => entry.extension_lies(),
             Finding::Heavy => is_heavy(entry),
-            Finding::Failed => false,
+            Finding::Failed | Finding::Larger => false,
         }
     }
 }
@@ -2754,7 +2750,7 @@ pub(crate) fn build_audit(
             prefetch: None,
             prefetch_key: None,
             results: HashMap::new(),
-            result_paths: HashMap::new(),
+            larger_outputs: 0,
             completed_outputs: HashSet::new(),
             conversion_destination: None,
             latest_output_root: None,
@@ -2765,7 +2761,7 @@ pub(crate) fn build_audit(
             #[cfg(feature = "updater")]
             updater: updates::Updater::default(),
             convert_cancel: None,
-            active_target_count: None,
+            active_pass: None,
             stopped_run: None,
             failures: HashMap::new(),
             failure_summary: String::new(),

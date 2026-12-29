@@ -100,13 +100,14 @@ impl Audit {
             _ if originals => return,
             _ => None,
         };
-        let mut rows = self.result_paths.iter().collect::<Vec<_>>();
+        let mut rows = self.results.iter().collect::<Vec<_>>();
         rows.sort_by_key(|(index, _)| **index);
         let mut plan = Vec::new();
         let mut urls = Vec::new();
         let mut differs = Vec::new();
         let mut nested = Vec::new();
-        for (index, output) in rows {
+        for (index, result) in rows {
+            let output = &result.written;
             let Some(entry) = self.entries.get(*index) else {
                 continue;
             };
